@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 对话流转 3.0
 // @namespace    local.only.ai.chat.flow.v3
-// @version      3.1.78
+// @version      3.1.79
 // @description  AI 对话流转 — 把 ChatGPT / DeepSeek 的对话导出并整理进本地资料库（格式 / 分类 / 对话 / 文件）。
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -41376,29 +41376,29 @@ module.exports = { createBreathFilterWire };
   module.exports = Object.freeze({
     
     'set.book.loc.name': "资料库",
-    'set.book.loc.note': "保存位置与目录排列",
+    'set.book.loc.note': "资料库位置与目录结构",
     'set.book.chat.name': '对话',
-    'set.book.chat.note': "保存格式与提取设置",
+    'set.book.chat.note': "保存格式与提取输出",
     'set.book.attach.name': '附件',
-    'set.book.attach.note': "保存附件与输出命名",
-    'set.book.diag.name': '日志和诊断',
-    'set.book.diag.note': "查看任务、诊断与更新",
+    'set.book.attach.note': "附件保存与文件命名",
+    'set.book.diag.name': '日志与诊断',
+    'set.book.diag.note': "任务记录、诊断与重置",
 
     
     
     
-    'set.page.loc.save.title': '保存位置',
+    'set.page.loc.save.title': '资料库位置',
     'set.page.loc.save.note': "本地资料库所在的文件夹",
     'set.page.loc.axis.title': '主视图',
-    'set.page.loc.axis.note': '自命名 / 项目',
+    'set.page.loc.axis.note': '按自命名分类或按项目排列',
     'set.page.chat.layers.title': "保存格式",
-    'set.page.chat.layers.note': "选择保存格式及其目录顺序",
-    'set.page.chat.out.title': '输出位置',
-    'set.page.chat.out.note': "提取文件默认存放的位置",
+    'set.page.chat.layers.note': "选择长期保存的文件格式",
+    'set.page.chat.out.title': '提取输出目录',
+    'set.page.chat.out.note': "提取文件默认导出的文件夹",
     'set.page.chat.history.title': '提取历史',
-    'set.page.chat.history.note': "是否保留每次提取的结果",
+    'set.page.chat.history.note': "提取完成后是否保留历史记录",
     'set.page.attach.save.title': "保存附件",
-    'set.page.attach.save.note': "保存对话时是否同时下载附件",
+    'set.page.attach.save.note': "导出对话时同步下载附件",
     
 
     'set.page.attach.tags.title': '附件标签',
@@ -41412,72 +41412,72 @@ module.exports = { createBreathFilterWire };
     'set.page.diag.bundle.title': '诊断包',
     'set.page.diag.bundle.note': "下载用于排查问题的诊断信息",
     /* [REV-2026-10-12] 用户点名要的「恢复出厂设置」（放在诊断包下面） */
-    'set.page.diag.reset.title': '恢复出厂设置',
-    'set.page.diag.reset.note': "回到出厂状态：对话内容只留 JSON、输出方式清回初始、忘掉选过的资料库和输出位置",
-    'set.btn.diag.reset': '恢复出厂设置',
-    'set.reset.confirm': "把插件恢复到出厂状态？\n\n会做四件：①「对话内容」只留 JSON；②「输出方式」清回初始（输出位置、格式、附件、ZIP、包名、保留提取历史）；③ 忘掉「提取入口/输出位置」那个文件夹；④ 忘掉「保存位置」（资料库）。\n不删任何文件：对话、附件、规则、索引、日志都留着；只是要你重新选一次资料库和输出位置。",
-    'set.reset.working': '正在清…',
-    'set.reset.done': "已恢复出厂设置：对话内容只留 JSON · 输出方式回到初始 · 资料库和输出位置已忘掉（下次会让你重新选）。没有删任何文件。",
-    'set.reset.failed': "没能恢复出厂设置：{message}",
+    'set.page.diag.reset.title': '恢复默认设置',
+    'set.page.diag.reset.note': "重置插件偏好与目录绑定，不会删除本地文件",
+    'set.btn.diag.reset': '恢复默认设置',
+    'set.reset.confirm': "确认恢复默认设置？\n\n将重置保存格式（仅 JSON）、提取偏好，并清除资料库与提取输出目录的绑定记录。\n本地已保存的对话与附件文件不会被删除。",
+    'set.reset.working': '正在重置…',
+    'set.reset.done': "已恢复默认设置，本地文件未受影响。下次使用请重新选择资料库与提取输出目录。",
+    'set.reset.failed': "恢复默认设置失败：{message}",
     /* [REV-2026-10-12] 首次「基础设置」引导（6 项开关；**缺哪个问哪个**，不是每次从头走 6 步）——
        文案全在这里，改文案不用碰逻辑。⚠️ 这个模块的键必须 `set.` 开头（合同 SET-001 守着）。 */
-    'set.setup.title': '基础设置',
-    'set.setup.step.label': '第 {n} 项 / 共 {total} 项',
-    'set.setup.missing': '还差 {n} 项没定，定完就能用了。',
+    'set.setup.title': '初始化设置',
+    'set.setup.step.label': '第 {n} / {total} 步',
+    'set.setup.missing': '还需完成 {n} 项基础配置',
     'set.setup.back': '上一步',
     'set.setup.next': '下一步',
-    'set.setup.done': '完成，开始使用',
+    'set.setup.done': '完成并开始使用',
     'set.setup.saving': '正在保存…',
-    'set.setup.done.message': "基础设置完成，可以开始用了。想改哪一项，去「设置」里对应的那一页。",
-    'set.setup.step1.title': '① 先选一个保存位置（资料库）',
-    'set.setup.step1.copy': "插件得先知道东西存在哪儿 —— 选一个文件夹当「资料库」。\n选个空文件夹最省事；已经有旧库就直接选它。",
-    'set.setup.library.label': '保存位置',
+    'set.setup.done.message': "初始化设置已完成，随时可在「设置」中调整。",
+    'set.setup.step1.title': '① 选择资料库位置',
+    'set.setup.step1.copy': "选择一个文件夹作为本地资料库。首次使用建议新建一个空文件夹；已有资料库可直接选择。",
+    'set.setup.library.label': '资料库位置',
     'set.setup.library.pick': '选择资料库',
-    'set.setup.library.none': '还没选',
+    'set.setup.library.none': '尚未选择',
     'set.setup.library.picked': '已选：{name}',
-    'set.setup.step2.title': '② 再定一下主视图（东西怎么摆）',
-    'set.setup.step2.copy': "「自命名」＝分类文件夹直接摆在格式层下；「项目」＝项目文件夹直接摆在格式层下。\n空库现在定最省事；以后想换要搬很多文件（设置页里换会先警告你）。",
+    'set.setup.step2.title': '② 选择目录主视图',
+    'set.setup.step2.copy': "「自命名」按自定义分类归档；「项目」按 ChatGPT 项目归档。建议在空库时确定，后续也可在设置中调整。",
     'set.setup.axis.self': '自命名',
     'set.setup.axis.project': '项目',
-    'set.setup.step3.title': '③ 平时留哪几种格式（对话内容）',
-    'set.setup.step3.copy': "默认只留 JSON（最省地方、最不容易出错）。要多留 Markdown / PDF / Word，就点开它们。\n（库里已经有内容的，这一步点了也不会去搬你已有的文件。）",
-    'set.setup.step4.title': '④ 附件存不存',
-    'set.setup.step4.copy': "「不保存」＝对话里提到的文件不往本地存（省地方，以后要看还得联网）。\n「保存」＝一起存下来。不动它，就是「不保存」。",
+    'set.setup.step3.title': '③ 选择默认保存格式',
+    'set.setup.step3.copy': "默认保存 JSON 格式（轻量且不易出错）。如需同时保存 Markdown、PDF 或 Word，可在此勾选。",
+    'set.setup.step4.title': '④ 是否同步保存附件',
+    'set.setup.step4.copy': "开启后将同时下载对话中的附件到本地资料库；默认不保存以节省磁盘空间。",
     'set.setup.attach.save': '保存附件',
     'set.setup.attach.skip': '不保存（默认）',
-    'set.setup.attach.note': "不动它也行 —— 直接点「下一步」就是「不保存」。",
-    'set.setup.step5.title': '⑤ 选一个输出位置（提取/导出先落到哪）',
-    'set.setup.step5.copy': "提取和导出出来的东西会先放进这个文件夹，你再从那儿搬走。\n这一步必须选：不选它，提取点下去会做不了。",
-    'set.setup.output.label': '输出位置',
-    'set.setup.output.pick': '选择输出文件夹',
-    'set.setup.output.none': '还没选',
+    'set.setup.attach.note': "保持默认即可直接点击「下一步」。",
+    'set.setup.step5.title': '⑤ 选择提取输出目录',
+    'set.setup.step5.copy': "按需提取对话时，文件会导出到此文件夹。建议单独新建一个专用空文件夹。",
+    'set.setup.output.label': '提取输出目录',
+    'set.setup.output.pick': '选择提取输出目录',
+    'set.setup.output.none': '尚未选择',
     'set.setup.output.picked': '已选：{name}',
-    'set.setup.step6.title': '⑥ 提取历史要不要留',
-    'set.setup.step6.copy': "每提取一次，插件会在库里留一份「提取历史」（就是这次提取出来的成品）。\n「始终保留」＝一直留着（默认）；「自动清理」＝做完就删，只留你搬走的那份；「每次询问」＝每次提取前问你一次。",
+    'set.setup.step6.title': '⑥ 设置提取历史保留方式',
+    'set.setup.step6.copy': "决定每次提取完成后，是否在资料库中保留一份提取历史记录。",
     'set.setup.history.keep': '始终保留（默认）',
     'set.setup.history.ask': '每次询问',
     'set.setup.history.cleanup': '自动清理',
-    'set.setup.loading': '正在读取已保存的资料库和设置…',
-    'set.setup.load.failed': '读取已保存的设置失败：{reason}。请重试读取。',
+    'set.setup.loading': '正在读取本地配置…',
+    'set.setup.load.failed': '读取配置失败：{reason}，请重试。',
     'set.setup.retry': '重试读取',
-    'set.setup.pick.cancelled': '已取消选择文件夹，你可以重新选择。',
-    'set.setup.next.need.library': '先选一个资料库，再点「下一步」。',
-    'set.setup.next.need.output': '先选一个输出文件夹，再点「下一步」。',
+    'set.setup.pick.cancelled': '已取消选择文件夹，可重新点击选择。',
+    'set.setup.next.need.library': '请先选择一个资料库文件夹，再点击「下一步」。',
+    'set.setup.next.need.output': '请先选择一个提取输出目录，再点击「下一步」。',
 
     
     
     
-    'set.row.chat.layers': '对话内容',
+    'set.row.chat.layers': '保存格式',
     'set.row.chat.history': "保留提取历史",
-    'set.page.attach.labels.title': '附件标签',
-  'set.page.attach.labels.note': '标签要不要用、附件怎么命名、标签里放什么',
-  'set.page.attach.cmd.title': '取回命令与收摊',
-  'set.page.attach.cmd.note': '取回区用完怎么回到预览状态',
-  'set.row.attach.sweep.auto': '自动回到预览状态',
-  'set.row.attach.sweep.manual': '手动回到预览状态',
-  'set.btn.attach.sweep': '回到预览状态',
-  'set.attach.sweep.auto': '打开后：下次进插件，只要取回区里有真文件就自动收走，回到预览状态（只留占位、清单、取回命令）。',
-  'set.attach.sweep.manual': '把取回区里已经取回出来的真文件收走，只留占位文件、清单和取回命令；要货时再跑一次取回命令。',
+    'set.page.attach.labels.title': '附件标签与命名',
+  'set.page.attach.labels.note': '设置附件文件名格式与标签',
+  'set.page.attach.cmd.title': '取回区清理',
+  'set.page.attach.cmd.note': '管理附件取回后的清理方式',
+  'set.row.attach.sweep.auto': '自动清理取回区',
+  'set.row.attach.sweep.manual': '手动清理取回区',
+  'set.btn.attach.sweep': '立即清理取回区',
+  'set.attach.sweep.auto': '开启后，下次打开插件时自动清理已取回的临时附件文件，恢复预览状态。',
+  'set.attach.sweep.manual': '立即清理取回区中的临时附件副本，仅保留清单与取回脚本。',
   'set.row.attach.naming': '附件命名方式',
     'set.row.attach.tags': '启用附件标签',
     'set.row.attach.tag.details': '标签内容',
@@ -41515,11 +41515,11 @@ module.exports = { createBreathFilterWire };
     'set.load.axis': "正在读取目录排列…",
     'set.load.layers': "正在读取保存设置…",
     "set.output.defaults.edit": "默认输出方式",
-    'set.setup.load.unavailable':'暂时读不到已保存的设置，尚不能确定是否选过资料库。请先下载操作诊断；可以重试读取，也可以自行重新选择资料库。',
+    'set.setup.load.unavailable':'暂时无法读取已保存的配置。可重试读取、重新选择资料库，或下载诊断信息排查。',
     'set.setup.load.reselect':'重新选择资料库',
     'set.setup.load.enter':'先进入主界面查看诊断',
-    'set.setup.load.dock':'设置读取未完成；请下载操作诊断，或到设置重新选择资料库。',
-    'set.directory.download':'下载操作诊断',
+    'set.setup.load.dock':'配置读取未完成，请前往「设置」重新选择资料库。',
+    'set.directory.download':'下载诊断信息',
     'set.load.out': "正在读取输出位置…",
     'set.load.logs': '正在读取近期任务…',
     'set.log.empty': '还没有近期任务。',
@@ -42779,6 +42779,26 @@ function createSetupWizard({ $, $$, appController, readSnapshot, getSnapshot, fr
   const el = () => $('[data-setup-wizard]');
   const currentKey = () => model?.queue[model.index] || null;
   const destination = () => model?.output || getSnapshot()?.output?.destination_name || '';
+  function libraryStatusInfo(snap) {
+    const name = String(snap?.library_name || '').trim();
+    const kind = String(snap?.library_kind || '');
+    if (!name) return { ready: false, status: c('set.setup.library.none'), blocker: c('set.setup.next.need.library') };
+    if (['current', 'current_migrating'].includes(kind)) {
+      return { ready: true, status: t('set.setup.library.picked', { name }), blocker: '' };
+    }
+    if (['legacy', 'v2.9.3', 'upgrade_required'].includes(kind)) {
+      return {
+        ready: false,
+        status: `已选「${name}」（旧版资料库，需先升级或改选空目录）`,
+        blocker: `「${name}」是旧版资料库，请另选一个空文件夹新建资料库，或进入主界面完成旧库升级。`,
+      };
+    }
+    return {
+      ready: false,
+      status: `所选目录「${name}」无法作为资料库（目录非空或权限不足）`,
+      blocker: `目录「${name}」非空或权限不足，请重新选择一个专用空文件夹作为资料库。`,
+    };
+  }
   function feedback(message = '', error = false) {
     const node = $('[data-setup-feedback]', el());
     node.textContent = message;
@@ -42804,6 +42824,9 @@ function createSetupWizard({ $, $$, appController, readSnapshot, getSnapshot, fr
     $('[data-setup-recovery]', root).classList.toggle('hidden', !readFailed);
     $('[data-setup-foot]', root).classList.toggle('hidden', loading || !key);
     $('[data-setup-retry]', root).classList.toggle('hidden', !readFailed);
+    const fbNode = $('[data-setup-feedback]', root);
+    const hasError = fbNode?.dataset.tone === 'error' && !fbNode?.classList.contains('hidden');
+    $('[data-directory-download]', root)?.classList.toggle('hidden', !readFailed && !hasError);
     $('[data-setup-step-label]', root).textContent = !loading && key
       ? t('set.setup.step.label', { n: model.index + 1, total: model.queue.length }) : '';
     if (!model) { lockControls(); return; }
@@ -42816,8 +42839,7 @@ function createSetupWizard({ $, $$, appController, readSnapshot, getSnapshot, fr
       const on = model.layers.includes(node.dataset.setupLayer);
       node.dataset.on = String(on); node.setAttribute('aria-pressed', String(on));
     }
-    $('[data-setup-library-status]', root).textContent = getSnapshot()?.library_name
-      ? t('set.setup.library.picked', { name: getSnapshot().library_name }) : c('set.setup.library.none');
+    $('[data-setup-library-status]', root).textContent = libraryStatusInfo(getSnapshot()).status;
     $('[data-setup-output-status]', root).textContent = destination()
       ? t('set.setup.output.picked', { name: destination() }) : c('set.setup.output.none');
     lockControls();
@@ -42868,11 +42890,17 @@ function createSetupWizard({ $, $$, appController, readSnapshot, getSnapshot, fr
     $('[data-setup-pick-library]', root).addEventListener('click', () => run(async () => {
       // 原始点击同步到目录选择器，不能先 await 其他操作而丢失用户手势。
       await appController.chooseLibrary();
-      await require('../runtime/directory-diagnostics').step('refresh',()=>readSnapshot({ fresh: true })); paint();
+      await require('../runtime/directory-diagnostics').step('refresh',()=>readSnapshot({ fresh: true }));
+      paint();
+      const info = libraryStatusInfo(getSnapshot());
+      if (info.ready) feedback('资料库已就绪，点击「下一步」继续');
+      else feedback(info.blocker, true);
     }, true));
     $('[data-setup-pick-output]', root).addEventListener('click', () => run(async () => {
       const entry = await appController.chooseExtractEntry();
-      model.output = String(entry?.name || ''); paint();
+      model.output = String(entry?.name || '');
+      paint();
+      if (model.output) feedback('提取输出目录已选择，点击「下一步」继续');
     }, true));
     for (const [attr, field, convert] of [['setup-axis', 'axis', String], ['setup-attachments', 'attachments', x => x === 'true'], ['setup-history', 'history', String]]) {
       for (const node of $$('[data-' + attr + ']', root)) node.addEventListener('click', () => {
@@ -42895,7 +42923,7 @@ function createSetupWizard({ $, $$, appController, readSnapshot, getSnapshot, fr
       const key = currentKey();
       if (!key) return;
       if (key === 'library' && missingSetupSteps(getSnapshot()).includes('library')) {
-        feedback(c('set.setup.next.need.library'), true); return;
+        feedback(libraryStatusInfo(getSnapshot()).blocker, true); return;
       }
       if (key === 'output' && !destination()) { feedback(c('set.setup.next.need.output'), true); return; }
       feedback(c('set.setup.saving'));
@@ -46509,7 +46537,7 @@ const { isMetaPath, LEGACY_META_ROOT, META_ROOT } = require('./storage/meta-path
 const BUILD_CHANNEL = typeof __ACF_BUILD_CHANNEL__ === 'string' ? __ACF_BUILD_CHANNEL__ : 'full';
 
 const VERSION_CENTER = Object.freeze({
-  app: '3.1.78',
+  app: '3.1.79',
   build: 'axis-model-rewrite-project-vs-selfnamed-2026-10-07',
   /* 每次交付都要换的构建号（用于分辨“到底更新没更新”） */
   build_id: '3.1.19',
