@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 对话流转 3.0
 // @namespace    local.only.ai.chat.flow.v3
-// @version      3.1.79
+// @version      3.1.80
 // @description  AI 对话流转 — 把 ChatGPT / DeepSeek 的对话导出并整理进本地资料库（格式 / 分类 / 对话 / 文件）。
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -17,7 +17,7 @@
      模块工厂和它写在同一个闭包里，所以每个模块都看得见它（src/version-center.js 读它，写进版本徽章）。
      ⚠️ 这一段是**模板字符串里面**的注释 —— 一律不许出现反引号（出现就把模板当场截断，
         这个工程已经栽过三次）。 */
-  const __ACF_BUILD_CHANNEL__ = "runtime";
+  const __ACF_BUILD_CHANNEL__ = "full";
   const modules = {
 "src/adapters/chatgpt-attachment-discovery.js": function(module, exports, require) {
 'use strict';
@@ -313,15 +313,15 @@ function authHeaders(token, { json = false } = {}) {
   return headers;
 }
 
-
-
-
-
+// 文件 id 有时会被抓成"带查询串"的样子（真机 2026-09-13，katex公式修改：
+// chatgpt:file:file_0000…%3Fgizmo_id%3Dg-p-6aa0b9…）。这种 id 直接编码进下载路径，
+// 平台只能当成一个不存在的文件（真机表现：十几件永远 403，而已存下来的三千多件里一件脏 id 都没有）。
+// 规则：**路径只留 file_ 那一段**；? 后面的参数解码后当查询参数拼回去（自定义 GPT 的 gizmo_id 就是这么传的）。
 function splitFileId(raw) {
   const original = String(raw ?? '').trim();
   if (!original) return { file_id: null, params: {} };
   let text = original;
-  
+  // 已经百分号编码过的查询串先还原，才切得开
   if (/%3F/i.test(text) || /%3D/i.test(text) || /%26/i.test(text)) {
     try { text = decodeURIComponent(text); } catch {  }
   }
@@ -335,7 +335,7 @@ function splitFileId(raw) {
   }
   const match = idPart.match(/(file_[A-Za-z0-9_-]+)/);
   const fileId = match ? match[1] : (idPart || null);
-  
+  // 顺带把附着在 id 后面的零散参数（没带 ? 的 `file_x&gizmo_id=y` 之类）也拆出来
   if (!match && idPart.includes('&')) {
     const [head, tail] = idPart.split('&');
     for (const [key, value] of new URLSearchParams(tail)) if (key) params[key] = value;
@@ -353,18 +353,18 @@ function fileIdFromEntity(entity = {}) {
   return fromPointer.file_id;
 }
 
-
+// id 上带的作用域参数（如 gizmo_id）——identity 用不着它，但下载时平台认它
 function fileIdParamsFromEntity(entity = {}) {
   const fromPointer = splitFileId(entity.source_pointer);
   const fromField = splitFileId(entity.source_file_id);
   return { ...fromPointer.params, ...fromField.params };
 }
 
-
-
-
-
-
+// ChatGPT 网页实测下载格式（2026-09-09 真机抓包）：
+//   /backend-api/files/download/{id}?download_intent=true[&check_context_scopes_for_conversation_id={convId}]
+//   响应 JSON 的 download_url 既可能是绝对 estuary 地址，也可能是站内相对
+//   /api/library/files/{libfileId}/project-content（2026-09-10 真机验证）。
+//   旧格式 ?inline=false（无 download_intent / 无对话作用域）→ HTTP 403。
 function accountDownloadCandidates({ fileId, conversationId = null, fileIdParams = null } = {}) {
   const { file_id: cleanId, params: ownParams } = splitFileId(fileId);
   if (!cleanId) return [];
@@ -613,9 +613,9 @@ function createChatGPTAttachmentTransport({ fetchImpl = globalThis.fetch, token 
 
 module.exports = {
   authHeaders,
-  
-  
-  
+  // 「把一个 id 切成 file_ 那一段 + 查询参数」——2026-09-17 起对外导出：
+  //   "认名字"那条路（`assets/attachment-name-backfill.js`）也要用同一把刀，
+  //   否则账本里的 `file_x?gizmo_id=…` 跟原始里的 `file_x` 永远对不上（真机 24 个里 15 个就是这么漏的）。
   splitFileId,
   fileIdFromEntity,
   accountDownloadCandidates,
@@ -635,64 +635,64 @@ module.exports = {
 
 'use strict';
 
+// chatgpt-rate-limit.js — **平台请求节流**（自适应：能快就快，被拦才慢）
+//
+// ── 这一版是怎么来的（她 2026-09-29 亲口定的口径，别改回去）────────────────────
+//   「这个 429 我觉得不单单只针对对话，可能还要针对这个**附件**。因为本质上你都是通过网络手段去抓东西……
+//     只要你下载，或者说**只要你保存，不管你是全部保存还是部分保存，它都会触发**，明白吗？
+//     触发是什么意思？就是**自动调速，自适应**。就是**如果能全速跑，那就全速跑。
+//     如果它不能全速跑，那就减速**，而不是说所有东西都一股脑的就慢速，明白没？」
+//
+// ⚠️ **3.0.107 我做错过一版**：那时候是"起手就固定 600ms 一律放慢"，正是她说**不要**的做法。
+//    现在改成：**第 0 档 = 全速（一点都不等）**，只有平台推回来才逐级放慢，连续成功再逐级加速回来。
+//
+// ── 这个文件负责两件事 ───────────────────────────────────────────────────────
+//   ① **429 全局分级冷却**（继承 2.9.85 真发布件：AI_Chat_Flow_v2.9.85_KaTeX候选_全局429冷却）
+//      429 记档按档升级：30s → 60s → 120s → 180s（level 0→3 封顶），且尊重 Retry-After（更大者生效）。
+//   ② **提前降速（自适应）**：两次平台请求之间的最小间隔，随"平台的脸色"上下调整。
+//
+// ── 谁能参与（`isPlatformRequestUrl`）─────────────────────────────────────────
+//   **所有走 ChatGPT 的请求**：对话详情、附件下载（含嵌套那条）、清单 / 文件库 / 用量……
+//   相对路径（`/backend-api/...`、`/api/...`）与 chatgpt.com / openai.com / oaiusercontent.com 都算。
+//   **别的域名不算**（比如"检查更新"去 GitHub 拿版号 —— 那不关平台的事，不该被平台限速牵连）。
+//
+// ── 放在哪儿生效（`createPacedFetch`）────────────────────────────────────────
+//   把真实 `fetchImpl` 包一层：**请求前等**（按当前档位）→ **拿到结果后告诉它**（成功/5xx/429）。
+//   adapter 里所有请求都走这一层，所以"包一处 = 覆盖全部"，不会漏掉哪个端点。
+//   附件下载那条链（`chatgpt-attachments.js`）也吃这一层 —— 它自己不知道 429 这回事，
+//   但它的 `fetchImpl` 就是这一层包过的，于是**下载附件同样会自适应**。
+//
+// ── 两条刻意的取舍（不是漏了）────────────────────────────────────────────────
+//   · **reset()（每轮同步起点）保留已经学到的档位** —— 那是"这个账号能有多快"的知识，不是"这一轮的冷却"。
+//     清掉的话她第二次点保存又从全速猛冲一遍、再撞一次 429 —— 那正是这次要治的病。
+//   · **不用一个固定间隔兜底**（哪怕小到 600ms）—— 她明确说了统一放慢是错的。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 2.9.85 继承的冷却档位（名字照旧，那是"2.9.85 有的必须有"的合同，测试 429-COOLDOWN-001 钉着）
 const CONVERSATION_429_COOLDOWNS_MS = [30000, 60000, 120000, 180000];
-
+// 提前降速的档位：**第 0 档是全速**（不等），后面一档比一档慢
 const THROTTLE_PACING_STEPS_MS = [0, 500, 1500, 4000];
-
+// 连续成功这么多次 → 往快里收一档
 const PACING_RECOVER_OK_COUNT = 8;
-
+// 已经在"学到的最低安全档"上、并且连续成功这么多次 → 才敢把那个下限松一格（试着再快一点）
 const PACING_FLOOR_RELAX_OK_COUNT = 20;
-
+// 刚被拦过的头几次，用这个倍数的"试探"间隔（平台刚说过"慢点"，别立刻又贴上去）
 const PACING_PROBE_COUNT = 3;
 const PACING_PROBE_MULTIPLIER = 3;
 
-
+// 平台域：只有这些才算"平台的脸色"
 const PLATFORM_HOSTS = ['chatgpt.com', 'chat.openai.com', 'openai.com', 'oaiusercontent.com'];
 
 function isPlatformRequestUrl(url) {
   const text = String(url || '').trim();
   if (!text) return false;
-  if (text.startsWith('/')) return true;                    
+  if (text.startsWith('/')) return true;                    // 同源相对路径都是平台后端
   let host = '';
   try { host = new URL(text).hostname.toLowerCase(); } catch { return false; }
   if (!host) return false;
   return PLATFORM_HOSTS.some((base) => host === base || host.endsWith(`.${base}`));
 }
 
-
+// 「当前这一档该等多久」——纯函数，测试只测它
 function pacingIntervalFor({ step = 0, probing = false, steps = THROTTLE_PACING_STEPS_MS } = {}) {
   const list = Array.isArray(steps) && steps.length ? steps : THROTTLE_PACING_STEPS_MS;
   const index = Math.min(Math.max(Number(step) || 0, 0), list.length - 1);
@@ -713,12 +713,12 @@ function createPlatformThrottle({
   const steps = Array.isArray(pacingStepsMs) && pacingStepsMs.length ? pacingStepsMs : THROTTLE_PACING_STEPS_MS;
   let cooldownLevel = 0;
   let cooldownUntil = 0;
-  let pacingStep = 0;              
-  let pacingFloorStep = 0;         
-  let consecutiveOk = 0;           
-  let floorOk = 0;                 
-  let probeRemaining = 0;          
-  let lastRequestAt = null;        
+  let pacingStep = 0;              // 越大越慢；0 = 全速
+  let pacingFloorStep = 0;         // **学到的最低安全档**：加速不许比它更快（见下面 slowDown 的注释）
+  let consecutiveOk = 0;           // 连续成功次数（够了就往快里收一档）
+  let floorOk = 0;                 // 已经在最低安全档上、还连续顺利了多少次（够多才敢松格）
+  let probeRemaining = 0;          // 还剩几次用"试探"间隔
+  let lastRequestAt = null;        // 上一次真的发出平台请求的时刻（null = 这一轮还没发过）
 
   function retryAfterMs(response) {
     const raw = response?.headers?.get?.('retry-after');
@@ -732,9 +732,9 @@ function createPlatformThrottle({
 
   function slowDown() {
     pacingStep = Math.min(pacingStep + 1, steps.length - 1);
-    
-    
-    
+    // 慢下来之后这一档就是"我们已知能用的最快档" —— 记成下限。
+    // 为什么需要它：光"被拦就慢、顺利就快"会**永远来回撞**（一恢复成全速就必然再被拦一次，
+    // 假平台端到端测试 429-PACE-008 当场证明了这件事）。记住下限就不会反复交学费。
     pacingFloorStep = Math.max(pacingFloorStep, pacingStep);
     consecutiveOk = 0;
     floorOk = 0;
@@ -743,7 +743,7 @@ function createPlatformThrottle({
 
   async function waitFor(url, { onWaitStatus = async () => {} } = {}) {
     if (!inScope(url)) return;
-    
+    // ① 先等 429 冷却（原有语义，一个字没改）
     let remaining = cooldownUntil - nowImpl();
     if (remaining > 0) {
       await onWaitStatus({ wait_ms: remaining, wait_seconds: Math.ceil(remaining / 1000), level: cooldownLevel });
@@ -751,13 +751,13 @@ function createPlatformThrottle({
         await sleepImpl(Math.min(1000, remaining));
       }
     }
-    
+    // ② 自适应间隔：全速档（0）时这一步一点都不会等
     if (lastRequestAt !== null) {
       const probing = probeRemaining > 0;
       const interval = pacingIntervalFor({ step: pacingStep, probing, steps });
       let gap = lastRequestAt + interval - nowImpl();
       if (gap > 0) {
-        
+        // 说出来，不然她会以为"卡住了"
         await onWaitStatus({
           pace_ms: gap, pace_interval_ms: interval, pace_step: pacingStep, pacing: true, probing,
         });
@@ -770,7 +770,7 @@ function createPlatformThrottle({
     if (probeRemaining > 0) probeRemaining -= 1;
   }
 
-  
+  // 撞到 429：记档升级 + 冷却 + 掉一档 + 进入试探
   function note(response, url) {
     if (!inScope(url) || response?.status !== 429) return 0;
     const fallback = CONVERSATION_429_COOLDOWNS_MS[Math.min(cooldownLevel, CONVERSATION_429_COOLDOWNS_MS.length - 1)];
@@ -782,7 +782,7 @@ function createPlatformThrottle({
     return delay;
   }
 
-  
+  // 把"这一次请求结果"告诉它（**每次都该调**，不只是 429）。传 null 表示网络错误/超时。
   function noteOutcome(response, url) {
     if (!inScope(url)) return { pacing_step: pacingStep, action: 'ignored' };
     const status = Number(response?.status) || 0;
@@ -790,10 +790,10 @@ function createPlatformThrottle({
       consecutiveOk += 1;
       const before = pacingStep;
       if (pacingStep > pacingFloorStep) {
-        
+        // 还有往快里收的余地 → 连续够了就收一档
         if (consecutiveOk >= PACING_RECOVER_OK_COUNT) { pacingStep -= 1; consecutiveOk = 0; }
       } else if (pacingFloorStep > 0) {
-        
+        // 已经卡在"学到的最低安全档"上了：要连续顺利很久，才敢把下限松一格（试着再快一点）
         floorOk += 1;
         if (floorOk >= PACING_FLOOR_RELAX_OK_COUNT) {
           pacingFloorStep -= 1;
@@ -804,18 +804,18 @@ function createPlatformThrottle({
       return { pacing_step: pacingStep, action: before === pacingStep ? 'ok' : 'recover' };
     }
     if (status === 0 || status >= 500) {
-      
+      // 5xx / 网络错误是 429 的前兆 —— 不等被拦，先掉一步
       return { pacing_step: slowDown(), action: 'slower' };
     }
-    
+    // 确定性 4xx（比如 404 换候选端点）：不是限速信号，既不加速也不放慢
     return { pacing_step: pacingStep, action: 'neutral' };
   }
 
   function reset() {
     cooldownLevel = 0;
     cooldownUntil = 0;
-    
-    
+    // ⚠️ 刻意**不**清 pacingStep / consecutiveOk：那是"这个账号能有多快"的知识，跨轮留着。
+    //    但"这一轮还没发过请求"要重置：新一轮的第一条不该白等。
     lastRequestAt = null;
     probeRemaining = 0;
   }
@@ -853,8 +853,8 @@ function createPlatformThrottle({
   };
 }
 
-
-
+// 把真实 fetch 包成"受节流的 fetch"：请求前等 → 拿到结果后告诉节流器。
+// adapter 里所有请求都走它 —— **包一处 = 覆盖全部端点**（含附件下载那条链）。
 function createPacedFetch({ fetchImpl, throttle = null, onWaitStatus = async () => {} } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('createPacedFetch 需要 fetchImpl');
   return async function pacedFetch(url, options) {
@@ -863,7 +863,7 @@ function createPacedFetch({ fetchImpl, throttle = null, onWaitStatus = async () 
     try {
       response = await fetchImpl(url, options);
     } catch (error) {
-      if (throttle) throttle.noteOutcome(null, url);   
+      if (throttle) throttle.noteOutcome(null, url);   // 网络错误/超时 = 429 的前兆
       throw error;
     }
     if (throttle) {
@@ -1017,6 +1017,8 @@ function createAttachmentCollector(conversationId) {
   const occurrenceByKey = new Map();
   
   
+  // 同一个附件（同一个 sourceKey）在一条对话里会出现好几次；名字可能只在其中一次上。
+  // 学到名字以后要把**整个附件**的空位都补齐，不许出现"这条有名字、那条没有"。
   const occurrencesBySourceKey = new Map();
   const knownNameBySourceKey = new Map();
 
@@ -1024,6 +1026,7 @@ function createAttachmentCollector(conversationId) {
     if (!name) return;
     if (!knownNameBySourceKey.has(sourceKey)) knownNameBySourceKey.set(sourceKey, name);
     
+    // 只补空位：**绝不覆盖**已经记下的名字（那是平台当时真的这么叫的）
     for (const occurrence of occurrencesBySourceKey.get(sourceKey) || []) {
       if (!occurrence.displayed_filename) occurrence.displayed_filename = name;
     }
@@ -1038,6 +1041,8 @@ function createAttachmentCollector(conversationId) {
     const occurrenceKey = `${messageId}|${sourceKey}`;
     
     
+    // 名字要在**实体**上也留一份：asset-engine 建资产时读的就是 entity.original_filename，
+    // 只放在 occurrence 上的话，资产那一层还是"没名字"（真机 file_0000… 就是这么来的）。
     learnName(sourceKey, descriptor.displayed_filename);
     const name = descriptor.displayed_filename || knownNameBySourceKey.get(sourceKey) || null;
 
@@ -1051,6 +1056,14 @@ function createAttachmentCollector(conversationId) {
       
       
       
+      // ⚠️ 真机事故 2026-09-15（用户用了很久才看出来）：这里原来是**直接 return**，
+      // 把"同一条消息里后到的、信息更全的候选"整条扔掉。
+      // ChatGPT 的 AI 生成图 / 粘贴图恰好长这样：
+      //   content.parts 里只有一个 asset_pointer（**没有名字**），
+      //   名字在 message.metadata.attachments[].name 上（真实名字，如 image-1789210786984.jpg）。
+      // 内容块先被收进来占了位，metadata 那条再来就被丢弃 → 名字永久丢失，
+      // 账本里 original_filename=null，货架上显示成 file_0000…（真机 410 个，其中 401 个是 active）。
+      // 规矩：**同一个附件的多次出现必须互相补齐**，不许"谁先来谁说了算"。
       if (!existing.displayed_filename && name) existing.displayed_filename = name;
       if (!existing.direction && direction) existing.direction = direction;
       if (!existing.occurred_at && occurredAt) existing.occurred_at = occurredAt;
@@ -1085,6 +1098,7 @@ function createAttachmentCollector(conversationId) {
       source_key: sourceKey,
       message_id: messageId,
       
+      // 用**这个附件已经知道的名字**（哪怕这次候选上没带）——同一条对话里名字要一致
       displayed_filename: name,
       direction,
       order,
@@ -1279,6 +1293,11 @@ function createChatGPTAdapter({
   
   
   
+  // ⭐ 镜像站定向单（2026-10-01 · share.cozews.com）：**同一个实现**，靠这两个口子
+  //    换"认哪个站"和"账本身份怎么探"。**不传 = 官方那条线一字不变**（默认值就是今天的行为）。
+  //    为什么不是"另写一条腿"：真机报告证明这个站就是官方 ChatGPT 前端 + `/backend-api` 同源反代，
+  //    连 `mapping`/`current_node`、`conversation-turn` 这些形状都一模一样（详见
+  //    `10_现役版本/AI_Chat_Flow_3.0_closure_work/28_镜像站适配_设计_2026-10-01.md`）。
   hosts = CHATGPT_HOSTS,
   sessionProbe = null,
 } = {}) {
@@ -1291,11 +1310,14 @@ function createChatGPTAdapter({
   if (typeof fetchImpl !== 'function') throw new ChatGPTAdapterError('fetch_missing', 'fetch implementation is required');
 
   
+  // 对话详情请求重试：429/5xx/网络错误可重试；确定性错误（4xx 非 429）不浪费重试
   const DETAIL_RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
-  const DETAIL_MAX_ATTEMPTS = 6; 
+  const DETAIL_MAX_ATTEMPTS = 6; // 2.9.85：对话详情 6 次（其他 3 次）
 
   
   
+  // **所有平台请求都走这一层**（她 2026-09-29 的口径：只要保存，不管全部还是部分，都会触发自适应）。
+  // 包一处的意义：对话详情、清单、文件库、用量、**附件下载**全都自动吃到节流，不会漏掉哪个端点。
   const request = createPacedFetch({ fetchImpl, throttle });
 
   async function fetchJsonCandidates(candidates, options) {
@@ -1317,6 +1339,10 @@ function createChatGPTAdapter({
     
     
     
+    // 镜像站上没有官方那套 `/api/auth/session`（真机实测：那条路回的是站自己的信封
+    // `{"code":0,"msg":"服务器错误"}`，HTTP 200 但**不是**平台的会话形状）→ 站点表交一个探法进来。
+    // ⚠️ 这一步是**硬闸**：`platform-sync.js` 里 `getSession()` 不 ok 会直接抛
+    //    `platform_session_unavailable`，同步压根起不来。所以镜像站必须在**这里**能拿到账本身份。
     if (typeof sessionProbe === 'function') {
       try {
         const probed = await sessionProbe({ request });
@@ -1359,6 +1385,8 @@ function createChatGPTAdapter({
 
   
   
+  // 对话详情抓取：每次 fetch 前等待全局 429 冷却；429 记档升级并重试；
+  // 收口 第13项：继承 2.9.85 全局对话详情 429 分级冷却（30/60/120/180s，runSync 起点重置）。
   async function fetchConversationRaw(conversationId, context, { onWaitStatus = async () => {} } = {}) {
     if (!conversationId) throw new ChatGPTAdapterError('conversation_id_missing', 'conversation id is required');
     const candidates = [
@@ -1367,6 +1395,7 @@ function createChatGPTAdapter({
     ];
     const options = { credentials: 'include', cache: 'no-store', headers: authHeaders(context) };
     
+    // 详情这条链要把它"在等什么"念给界面（冷却 / 主动放慢），所以单独包一份带 onWaitStatus 的
     const paced = createPacedFetch({ fetchImpl, throttle, onWaitStatus });
     const errors = [];
     for (let attempt = 1; attempt <= DETAIL_MAX_ATTEMPTS; attempt += 1) {
@@ -1378,7 +1407,7 @@ function createChatGPTAdapter({
           response = await paced(endpoint, options);
         } catch (error) {
           errors.push(`${endpoint}:${error.message}`);
-          roundRetryable = true; 
+          roundRetryable = true; // 网络错误 → 下一轮重试
           continue;
         }
         if (response.ok) {
@@ -1392,17 +1421,18 @@ function createChatGPTAdapter({
         if (status === 429) {
           roundRetryable = true;
           saw429 = true;
-          break; 
+          break; // 429：本轮不再撞下一个候选，等冷却后下一轮（冷却已由 paced 那一层记档）
         }
         if (DETAIL_RETRYABLE_STATUSES.has(status)) {
-          roundRetryable = true; 
+          roundRetryable = true; // 5xx 可重试 → 试下一个候选端点
           continue;
         }
         
+        // 确定性 4xx（非 429）：换候选端点试一次即可
       }
       if (attempt >= DETAIL_MAX_ATTEMPTS) break;
-      if (!roundRetryable) break; 
-      if (saw429) continue; 
+      if (!roundRetryable) break; // 本轮全是确定性失败 → 不浪费重试
+      if (saw429) continue; // 冷却已由下一轮 waitFor 保证，不再额外退避
       const backoffMs = Math.min(8000, 600 * (2 ** (attempt - 1))) + Math.floor((randomImpl() || 0.5) * 250);
       await sleepImpl(backoffMs);
     }
@@ -1498,6 +1528,8 @@ function createChatGPTAdapter({
     const normalizedMaxItems = Math.max(normalizedLimit, Number(maxItems) || 10_000);
     
     
+    // maxPages：**只列最近几页**（用户 2026-09-15："库体量太大，每次都完整拉下来太耗时间"）。
+    // 不传 = 老行为（一直翻到底）。传了就是"我只要最近这些"，返回时 completeness 会是 partial。
     const normalizedMaxPages = Number.isFinite(Number(maxPages)) && Number(maxPages) > 0 ? Math.floor(Number(maxPages)) : null;
 
     async function fetchPinned(endpointBase, query) {
@@ -1536,6 +1568,7 @@ function createChatGPTAdapter({
           });
         }
         
+        // 只要最近这几页：拿够了就停（caller 会把这个清单标成 partial，绝不据此判断"某条被删了"）
         if (normalizedMaxPages !== null && pageCount >= normalizedMaxPages) break;
 
         const query = new URLSearchParams({
@@ -1591,6 +1624,9 @@ function createChatGPTAdapter({
         
         
         
+        // The server-reported total is diagnostic only. A short page is the
+        // transport-level end signal. Exact multiples therefore safely request
+        // one additional empty page.
         if (pageItems.length < normalizedLimit) break;
       }
 
@@ -1612,6 +1648,12 @@ function createChatGPTAdapter({
     
     
     
+    // A multi-page offset scan can silently skip an item if the remote list is
+    // reordered while paging. Re-scan the lightweight inventory through the
+    // same pinned endpoint and require the Conversation ID set to be stable
+    // before declaring the snapshot complete. Single short pages are already
+    // atomic enough for this transport and do not need the second pass.
+    // 「只看最近几页」那一趟也是一页就停 → 同样不需要二次扫描（它本来就只是 partial 快照）。
     if (mode !== 'fast' && first.page_count > 1 && !first.truncated) {
       const second = await scan({ endpointBase: first.endpoint });
       const firstIds = new Set(first.items.map((item) => item.id));
@@ -1647,6 +1689,7 @@ function createChatGPTAdapter({
       reported_totals: first.reported_totals,
       endpoint: first.endpoint,
       
+      // 「只看最近几页」→ 这是**局部**清单，必须如实说 partial（谁都不许据此判断"某条被删了"）
       completeness: first.truncated ? 'partial' : 'complete',
       truncated: Boolean(first.truncated),
       page_count: first.page_count,
@@ -1758,6 +1801,7 @@ function createChatGPTAdapter({
     let archived;
     try {
       
+      // 归档那一趟同样只取最近几页：这只是"给我一份能勾选的清单"，不是权威全表
       archived = await fetchInventory(context, { archived: true, limit, mode, maxPages });
     } catch (error) {
       return {
@@ -1802,6 +1846,7 @@ function createChatGPTAdapter({
         ...archived.items.map((item) => ({ ...item, source_state: 'archived' })),
       ],
       
+      // 任何一边被截断（只看最近几页）→ 整份清单就是局部的
       completeness: active.completeness === 'partial' || archived.completeness === 'partial' ? 'partial' : 'complete',
       truncated: Boolean(active.truncated || archived.truncated),
       scope: 'library',
@@ -1814,9 +1859,12 @@ function createChatGPTAdapter({
   
   
   
+  // 附件下载：**同样吃节流那一层**（她 2026-09-29：「这个 429 不单单只针对对话，可能还要针对附件」）。
+  // 下载链自己不知道 429 这回事 —— 它拿到的 fetchImpl 就是包过的，所以下载也会自适应；
+  // 而且它内部两个请求（拿元数据 + 那条嵌套下载）都在这层里面，不会漏。
   function createAttachmentTransport({ context = null, fetchImpl: transportFetchImpl = fetchImpl } = {}) {
     const paced = transportFetchImpl === fetchImpl
-      ? request                                                     
+      ? request                                                     // 默认那条：直接复用同一个节流器
       : createPacedFetch({ fetchImpl: transportFetchImpl, throttle });
     return createChatGPTAttachmentTransport({ fetchImpl: paced, token: credentialFromContext(context) });
   }
@@ -1874,8 +1922,10 @@ function createChatGPTAdapter({
     normalizeConversation,
     createAttachmentTransport,
     
+    // 收口 第13项：run 起点（2.9.85 runSync）调用，重置 429 冷却（学到的档位刻意留着）
     resetThrottle: () => throttle.reset(),
     
+    // 只读状态（测试断言 / 诊断 / UI 可选展示）
     throttleState: () => throttle.state(),
   });
 }
@@ -2117,8 +2167,8 @@ function createAttachmentCollector(conversationId) {
     if (!descriptor) return null;
     const sourceKey = sourceKeyForDescriptor(descriptor);
     const occurrenceKey = `${messageId}|${sourceKey}`;
-    
-    
+    // 与 ChatGPT 同一个坑、同一个规矩（真机 2026-09-15）：同一个附件的多次出现要**互相补齐**，
+    // 不许"谁先来谁说了算"——先到的候选没名字，后到的才有，直接 return 就等于把名字扔了。
     const existing = occurrenceByKey.get(occurrenceKey);
     if (existing) {
       if (!existing.displayed_filename && descriptor.displayed_filename) existing.displayed_filename = descriptor.displayed_filename;
@@ -2502,43 +2552,43 @@ module.exports={isHidden,recipientOf,channelOf,contentTypeOf,isVisibleChatMessag
 
 'use strict';
 
+/* ═══ 镜像站定向单：share.cozews.com（2026-10-01） ═══════════════════════════════
+   她 2026-10-01 拍的边界：「**就做这个定向单就行了，其他的都不要紧**。」
+   → 只认这一个站；**不做**"放宽到所有 https 站"、也不做"一片镜像站"那条路。
+     （⚠️ 这一段是块注释：正文里**不许出现块注释的收尾符号** —— 这个工程已经栽过一次，
+      我刚又栽了一次：把 `@match` 那行的通配写法原样写进来，正好两字连着当成了收尾符。）
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+   真机结论（4 份探针报告 + 代码核实，全文见
+   `10_现役版本/AI_Chat_Flow_3.0_closure_work/28_镜像站适配_设计_2026-10-01.md`）：
+     · 这个站就是**官方 ChatGPT 前端**（`[data-testid^="conversation-turn-"]` × 12、
+       `[data-message-author-role]` × 12）+ **`/backend-api` 同源反代**
+       （`GET /backend-api/conversation/<id>` → 200，返回含 `mapping` + `current_node`）；
+     · 所以**同一个 adapter 实现**就能用，只要换两样：
+       ① `hosts` —— 认哪个站；② `sessionProbe` —— 账本身份怎么探（见下）。
+       ⚠️ **id 沿用 `chatgpt`**：库里好几处硬判 `platform === 'chatgpt'`
+         （`src/domain/product-invariants.js`、`src/runtime/app-controller.js:1084`、
+         `src/adapters/chatgpt.js` 自己的 attachment/normalize 两处），
+         而这个站本来就是同一个平台被反代 → 身份沿用、**区分交给"账号范围"**（account_scope）
+         最省、爆炸半径最小；另起一个 id 会连带改一串别人。
+     · 附件链路实测都在（`/backend-api/files/download/<id>`、`/backend-api/estuary/content`
+       直接吐 `application/pdf`、`/backend-api/conversation/<id>/interpreter/download`）
+       → **能力位一个都不动**（不写脏账，也不假降级）。
+     · ⚠️ 它**自己**没有"库/空间"那一页（`/space`、`/library` 服务端 404）；但**库的接口在**
+       （`files/library/files/<id>/versions`、`files/library/directories/path` 都 200）
+       → 那一页由**我们插件自己画**，不向镜像站要页面。
+   ═══════════════════════════════════════════════════════════════════════════════ */
 
 const { createChatGPTAdapter } = require('./chatgpt');
 
-
+// 这一个站。加站要先读那份设计文档（她拍的边界是"只做定向单"）。
 const MIRROR_HOSTS = Object.freeze(['share.cozews.com']);
 
-
-
-
-
-
-
+// 账本身份从哪来：官方走 `/api/auth/session`（`accessToken` + `user`）；
+// 镜像站那条**实测不是平台的会话形状**（HTTP 200，回的却是站自己的 `{"code":0,"msg":"服务器错误"}` 信封），
+// 所以改问 `/backend-api/me`（真机抓到过 200，字段：`id` / `email` / `display_name` / `orgs` …）。
+// ⚠️ 只取"账号范围"，**不取也不带任何 token** —— 镜像站全靠 cookie（`credentials:'include'`）。
+// ⚠️ 这一步是**硬闸**：`src/runtime/platform-sync.js` 里 `getSession()` 不 ok 会直接抛
+//    `platform_session_unavailable`，同步压根起不来。所以这里必须真能拿到 account_scope。
 async function probeShareCozewsSession({ request } = {}) {
   const empty = (status) => ({
     ok: false, status: status == null ? 0 : status, credential: null, token: null, user: null,
@@ -2559,7 +2609,7 @@ async function probeShareCozewsSession({ request } = {}) {
   return {
     ok: Boolean(accountScope),
     status: response.status,
-    credential: null,          
+    credential: null,          // 镜像站不要 Bearer；给了反而可能被它拦
     token: null,
     user: {
       id: me && me.id ? String(me.id) : null,
@@ -2567,7 +2617,7 @@ async function probeShareCozewsSession({ request } = {}) {
       name: (me && (me.display_name || me.name)) || null,
     },
     account_scope: accountScope,
-    workspace_scope: null,     
+    workspace_scope: null,     // 这边没有 workspace 概念 → completeness 会如实报 partial
     identity_source: 'mirror:/backend-api/me',
   };
 }
@@ -2782,10 +2832,10 @@ class PlatformAdapterRegistryError extends Error {
 
 function createPlatformAdapterRegistry({ factories = [] } = {}) {
   const entries = [];
-  
-  
-  
-  
+  // ⚠️ 造过的 adapter **要留着**（原来每次 list()/resolve() 都 factory() 造一个新的）。
+  //    为什么重要：节流器活在整个 adapter 里面（429 冷却 + "学到的档位"）。
+  //    每次都造新的 = 每条链各记一份 = 所谓"全局 429 冷却"其实只是"每次调用自己的"，
+  //    她那条"只要你保存都会触发、同一套自适应"就落不了地。缓存之后才真的全局。
   const created = new Map();
 
   function instantiate(factory) {
@@ -2822,8 +2872,8 @@ function createPlatformAdapterRegistry({ factories = [] } = {}) {
 function createDefaultPlatformAdapterRegistry({ fetchImpl = globalThis.fetch } = {}) {
   return createPlatformAdapterRegistry({ factories: [
     () => require('./chatgpt').createChatGPTAdapter({ fetchImpl }),
-    
-    
+    // ⭐ 镜像站定向单（share.cozews.com，2026-10-01）：**同一个实现**、只换"认哪个站"和"账本身份怎么探"。
+    //    ⚠️ 加站点之前先读 `28_镜像站适配_设计_2026-10-01.md`（她拍的边界：只做这一个定向单）。
     () => require('./mirror-share-cozews').createShareCozewsMirrorAdapter({ fetchImpl }),
     () => require('./deepseek').createDeepSeekAdapter({ fetchImpl }),
   ] });
@@ -2957,8 +3007,8 @@ async function fetchPlatformOriginal({ conversation, entity, occurrence, resolve
 
 
 async function writeConversationAttachmentProjection({ io, registry, conversationUid, conversationId = null, title = '', attachmentDirectory } = {}) {
-  
-  
+  // 用户 2026-09-15：**两边都放**——顶层按分类那份 + 项目视图第 5 层（10_项目/<项目名>/04_附件/<对话>/）。
+  // 所以这里按"这个对话的所有视图位置"逐个写；显式传了 attachmentDirectory（单一位置）时只写那一个。
   if (attachmentDirectory) {
     const single = await refreshAttachmentView({ io, registry, conversationUid, conversationId, title, attachmentDirectory });
     if (!single?.refreshed) throw new Error(`attachment projection refresh failed: ${single?.reason || 'unknown'}`);
@@ -2986,7 +3036,7 @@ function conversationAttachmentSummary({ conversation, conversationUid, registry
     return Boolean(content?.local_path || content?.bytes_present === true);
   }).length;
   const actionable = assets.filter((asset) => asset?.processing_state !== 'closed' && asset?.actionable !== false).length;
-  
+  // 缺字节 = 还没落到本地。只要还有缺字节，就绝不能报"完整"（否则同步会据此跳过，永远不再尝试）。
   const missingBytes = assets.filter((asset) => {
     const content = asset?.content_id ? registry?.contents?.[asset.content_id] : null;
     return !(content?.local_path || content?.bytes_present === true);
@@ -2996,7 +3046,7 @@ function conversationAttachmentSummary({ conversation, conversationUid, registry
   if (!assetIds.length && discovery.verified) conversationStatus = 'verified-empty';
   else if (!assetIds.length) conversationStatus = 'unverified';
   else if (!missingBytes.length && actionable === 0) conversationStatus = 'complete';
-  
+  // 剩下的都试过了、平台明确不给（JS/已删除文件）→ 如实说"当前不可完整获取"，而不是假装完整
   else if (missingBytes.length && actionable === 0 && missingBytes.every((asset) => attachmentPlatformUnavailable(asset))) conversationStatus = 'lost-unavailable';
   return {
     conversation_uid: uid,
@@ -3077,9 +3127,9 @@ async function ingestConversationAttachments({
   shouldProcessEntity = async () => true,
   now = () => new Date().toISOString(),
 } = {}) {
-  
-  
-  
+  // 老格式（2.9.85）不该把附件补齐整条链掐断：**能转成标准对话就转，转不动才报错**。
+  // 真机 2026-09-13：补齐跑到第 279/279 个对话，就因为这里校验不过而整轮失败，
+  // 前面的关系重建成果也白等一场。（同样手法已用在"恢复"和"历史事件"两处。）
   try {
     assertStandardConversation(conversation);
   } catch (error) {
@@ -3130,8 +3180,8 @@ async function ingestConversationAttachments({
       source: 'conversation',
     });
 
-    
-    
+    // A locally explicit relation deletion is durable. Discovery may refresh the evidence,
+    // but it must not reactivate or redownload that Conversation relation.
     if (relation.state !== 'active') continue;
     if (selected && !selected.has(String(entity.entity_id))) continue;
     const workDecision = normalizeWorkDecision(
@@ -3153,21 +3203,21 @@ async function ingestConversationAttachments({
     const sourceEvidenceDelta={changed:sourceEvidenceChanged,before:sourceEvidenceBefore,after:attachmentSourceEvidence(asset)};
     const dependentConversationCount=activeAttachmentDependents(registry,asset.attachment_id);
 
-    
-    
-    
+    // 平台明确不提供（有 HTTP 证据：.user.js 被拒 / 文件已被服务器删除 / 修复后仍 403）：
+    // 每轮都去撞一次只是白烧请求，所以默认不再尝试；显式点名（entityIds 选中）仍会照做。
+    // 资产/关系已在上方 upsert，账本口径不变，只是不再发网络请求。
     if (!selected && priorAsset && priorAsset.processing_state === 'closed' && attachmentPlatformUnavailable(priorAsset)) {
       await onProgress({ phase:'attachment', conversation_uid:uid, conversation_id:conversation.conversation_id, position:index + 1, total:entities.length, entity_id:entity.entity_id, attachment_id:asset.attachment_id, status:'skipped-platform-unavailable', execution_outcome:'skipped', repair_reason:repairReason, before_state:beforeState, source_evidence_delta:sourceEvidenceDelta, after_state:attachmentExecutionState(asset), dependent_conversation_count:dependentConversationCount });
       continue;
     }
 
-    
-    
-    
-    
-    
-    
-    
+    // ⚠️ 2026-09-28 附件收尾（施工单 §6）：**她在本地明确删掉的本体，普通同步不许偷偷下回来。**
+    //   这是"补货"之外的另一件事：补货是纯本地、不联网；这里是**联网重下**，性质完全不同。
+    //   她的规则原文：「**用户明确删掉的附件，3.0 必须尊重这个本地决定。**」
+    //   只有**显式点名**（`selected`，也就是她按「重新补回（会联网）」把这一件挑出来）才放行 ——
+    //   那一步会先把状态撤销回 pending-download，所以正常情况这里也不会拦到它。
+    //   为什么上游已经不在欠账桶里了还要再拦一道：桶是"算出来的"，这里是"执行前最后一道" ——
+    //   任何上游算错都不该变成一次偷偷的联网下载。
     if (!selected && (asset.status === 'local-deleted' || priorAsset?.status === 'local-deleted')) {
       await onProgress({ phase:'attachment', conversation_uid:uid, conversation_id:conversation.conversation_id, position:index + 1, total:entities.length, entity_id:entity.entity_id, attachment_id:asset.attachment_id, status:'skipped-local-deleted', execution_outcome:'skipped', repair_reason:repairReason, before_state:beforeState, source_evidence_delta:sourceEvidenceDelta, after_state:attachmentExecutionState(asset), dependent_conversation_count:dependentConversationCount });
       continue;
@@ -3277,12 +3327,30 @@ module.exports = {
 
 
 
+// attachment-body-rename.js — 把 `20_文件库` 里那种 `file_<id>`（连后缀都没有）的本体改成**真名字**
+//
+// 真机背景（2026-09-15 只读核对）：
+//   用户 backlog 第 1 项的原话就是「20_文件库 里 296 个以 file_... 命名的文件」。
+//   实测：正好 296 个文件、**全都没有后缀**、一共 67.8 MB。
+//   原因不是"平台没给名字"，而是我们当年抓漏了（名字在 message.metadata.attachments[].name）：
+//     存本体时"首选文件名"退化成 source_file_id 本身 → 文件名 = file_<id>，后缀也没有。
+//   名字已经补回账本（见 attachment-name-backfill），这一步把**磁盘上的文件名**也对齐。
+//
+// 顺序上的硬要求（做错任何一条都是在毁她的库）：
+//   ① 先写新文件 → **读回来校验哈希** → 才改账本 → 最后才删旧文件。
+//      宁可多留一个文件（下次对账会报"不在账上的文件"，无害），
+//      也绝不能让账本指向一个不存在的文件（那她就看到"真实文件不存在"）。
+//   ② 正常的文件名一个都不动（只有 file_ 开头/没后缀的才动）。
+//   ③ 目标名字已被**别的**内容占用 → 加 sha 短后缀，绝不覆盖别人的文件。
+//   ④ 内容哈希和账本对不上（本地被改过）→ 不动、不删，如实报出来。
+//   ⑤ 单个文件失败不影响其它。
 const { sha256Hex } = require('../sync/transaction');
 const { safeAttachmentFileName } = require('./attachment-store');
 
 const LIBRARY_ROOTS = ['20_文件库/', '文件库/'];
 
 
+// mime → 后缀（没有后缀的名字才有救；表里没有的用 subtype 兜底）
 const MIME_EXTENSION = {
   'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/gif': '.gif',
   'image/webp': '.webp', 'image/bmp': '.bmp', 'image/svg+xml': '.svg', 'image/avif': '.avif',
@@ -3309,10 +3377,16 @@ function basenameOf(value) { return normalizePath(value).split('/').filter(Boole
 
 
 
+// 「有后缀」要连**全角句点**一起认：真机里真的有一个名字叫 `粘贴的 markdown (1)。md`
+// （平台给的名字里带全角句点）。只认 ASCII 点的话会被判成"没后缀"，然后被补成 `…。md.txt`
+// —— 这是 2026-09-15 在真字节预演（tools/repro-body-rename-real.cjs）里抓出来的。
 function hasExtension(name) { return /[.。．][A-Za-z0-9]{1,6}$/.test(String(name || '')); }
 
 
 
+// 「后缀是全角句点」的也要修（2026-09-17 加）：真机里有一个本体叫 `粘贴的 markdown (1)。md`，
+//   Windows 不认「。」当扩展名分隔符 → **双击打不开**。`hasExtension` 认它（所以我们以前跳过了它），
+//   但用户打不开 —— 所以这种也要进候选，改名的落点会把「。」换成 ASCII 点（见 attachment-store）。
 function hasFullWidthExtensionOnly(name) {
   const value = String(name || '');
   if (/\.[A-Za-z0-9]{1,6}$/.test(value)) return false;
@@ -3333,6 +3407,9 @@ function withShaSuffix(name, sha256) {
 
 
 
+// 「这个名字是不是废的」——比 attachment-name-backfill 的 looksUnnamed **宽松一点**：
+// 这里"没有后缀"不算废（后缀可以从 mime 补），只有"空 / file_ 开头 / 就是 id"才算废。
+// 为什么必须宽松：真机里有一类名字叫「截图」——是好名字，只是没后缀。
 function usableName(name, asset) {
   const value = String(name || '').trim();
   if (!value) return false;
@@ -3342,6 +3419,7 @@ function usableName(name, asset) {
 }
 
 
+// 给这份本体积找一个"能用的真名字"：从引用它的资产里挑（先挑名字最好的那个）
 function preferredNameFor(contentId, registry) {
   const assets = Object.values(registry?.assets || {}).filter((asset) => asset?.content_id === contentId);
   for (const asset of assets) {
@@ -3349,6 +3427,7 @@ function preferredNameFor(contentId, registry) {
     if (usableName(name, asset)) return { name, mime: asset?.mime_type || null };
   }
   
+  // 名字都不好：用别名里最好的一个（补名字时写进去的），仍不行就放弃
   for (const asset of assets) {
     for (const alias of Array.isArray(asset?.aliases) ? asset.aliases : []) {
       const name = String(alias || '').trim();
@@ -3375,6 +3454,7 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
     if (content?.superseded_by) continue;
     const base = basenameOf(currentPath);
     
+    // 只有"看着就是没名字 / 打不开"的本体才动（file_ 开头 / 没后缀 / 后缀是全角句点）
     if (!/^file[_-]/i.test(base) && hasExtension(base) && !hasFullWidthExtensionOnly(base)) continue;
     position += 1;
     totals.candidates += 1;
@@ -3385,7 +3465,7 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
     let wanted = safeAttachmentFileName(preferred.name, content?.sha256);
     if (!hasExtension(wanted)) {
       const ext = mimeExtension(preferred.mime);
-      if (!ext) { totals.skipped_no_name += 1; continue; } 
+      if (!ext) { totals.skipped_no_name += 1; continue; } // 没有后缀又推不出后缀 → 宁可不改，也别造一个没后缀的文件
       wanted = `${wanted}${ext}`;
     }
     const root = LIBRARY_ROOTS.find((candidate) => currentPath.startsWith(candidate));
@@ -3397,6 +3477,10 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
       
       
       
+      // 目标位置已经有文件了 → 让开（加 sha 短后缀），**绝不覆盖**。
+      // ⚠️ 这里原来判断的是"账本里有没有别的 content 占着这个路径"，漏掉了"磁盘上有文件但账本没记"
+      //   （她的库里就有这种：手动丢进 20_文件库 的文件）→ 会直接把别人的文件覆盖掉。
+      //   测试 RENAME-004 就是这么抓出来的。现在只看**磁盘上在不在**，以及它是不是我们自己那份。
       if (await exists(io, targetPath)) {
         const ownedByThisContent = Object.values(registry.contents)
           .some((item) => normalizePath(item?.local_path) === targetPath && item?.content_id === contentId);
@@ -3408,6 +3492,7 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
       const actualSha = await sha256Hex(bytes, cryptoImpl);
       const expectedSha = String(content?.sha256 || '').toLowerCase();
       
+      // 内容对不上账本 → 不动、不删（这是她库里的真实性问题，不该被改名动作掩盖）
       if (expectedSha && actualSha !== expectedSha) {
         totals.sha_mismatch += 1;
         failures.push({ content_id: contentId, path: currentPath, reason: 'sha-mismatch' });
@@ -3419,7 +3504,7 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
       if (readbackSha !== actualSha) {
         totals.failed += 1;
         failures.push({ content_id: contentId, path: currentPath, target: targetPath, reason: 'write-verify-failed' });
-        continue; 
+        continue; // 新文件没写对 → 旧文件一个字节都不许删
       }
       const at = typeof now === 'function' ? now() : String(now || '');
       content.last_known_path = currentPath;
@@ -3444,6 +3529,10 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
   
   
   
+  // ⚠️ 顺序是这套东西的命门：**账本先落盘，再删旧文件**。
+  //   反过来的话，一旦账本没写成（断电/权限），账本还指着已经被删掉的旧文件 → 她就看到"真实文件不存在"。
+  //   所以 persist 由调用方给（真的把账本写下去）；persist 没成功，旧文件一个都不删——
+  //   最坏结果只是多留几个文件（下次对账报"不在账上的文件"，无害）。
   let cleaned = 0;
   let persistFailed = null;
   if (moved.length) {
@@ -3458,6 +3547,7 @@ async function renameDegenerateBodies({ io, registry, persist = null, onProgress
       }
     } else {
       
+      // 账本没落盘：把刚写出来的新文件也撤回，保持"要么全改、要么全不改"
       for (const item of moved) { try { await io.remove(item.to); } catch {  } }
     }
   }
@@ -3670,7 +3760,7 @@ function bindAssetContent(registry, attachmentId, contentId, meta = {}) {
 
 function processingClosed(asset) {
   if (asset?.processing_state === 'closed') return true;
-  
+  // `local-deleted` = 她明确在本地删掉了（施工单 §6）：**已经收口**，不是"还有活要干"。
   return ['complete', 'manual-complete', 'manual_complete', 'unavailable', 'ignored', 'local-deleted'].includes(String(asset?.status || ''));
 }
 
@@ -3685,7 +3775,7 @@ const MISSING_ATTACHMENT_CATEGORIES = Object.freeze([
   'refresh_source',
   'platform_unavailable',
   'manual_supplement',
-  
+  // 她明确在本地删掉的（施工单 §6）：单独立一档，**不属于**上面任何一个"要自动去拿"的桶。
   'local_deleted',
   'ignored',
   'orphaned',
@@ -3703,9 +3793,9 @@ function classifyMissingAttachment(asset, context = {}) {
     || nextAction === 'source-refresh';
 
   if (status === 'ignored') return 'ignored';
-  
-  
-  
+  // ⚠️ 2026-09-28 附件收尾（施工单 §6）：**必须排在 `hasStableFileId` 前面** ——
+  //   排在后面的话，几乎每一件附件都有稳定 file id，她删过的就会被算成 retry_download、
+  //   被普通同步偷偷下回来。顺序本身就是这条规矩的意义。
   if (status === 'local-deleted') return 'local_deleted';
   if (['unavailable', 'permanent-unavailable', 'permanent_unavailable'].includes(status)) return 'platform_unavailable';
   if (['persistent-failure', 'persistent_failure', 'manual-supplement', 'manual_supplement', 'human-added', 'human_added'].includes(status)) return 'manual_supplement';
@@ -3748,7 +3838,7 @@ function attachmentCoverage(registryInput) {
     missing,
     categories,
     category_by_asset,
-    
+    // Compatibility aliases for existing controller/UI code. New arithmetic must use total/verified/missing/categories.
     total_assets: total,
     bytes_present: verified,
     processing_closed,
@@ -3819,28 +3909,28 @@ module.exports = { DECISION_SCHEMA_VERSION, attachmentDecisionPlan, decisionIds,
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// attachment-detach.js — 「她把这个对话的附件货架整个删掉了」这一件事的唯一判据与唯一动作
+//
+// 为什么要有它（她 2026-09-17 亲口裁定的"甲"，2026-09-18 接上）：
+//   她的原话（意思）：「**我剪走了，意思就是说这个东西我是还在用的**」
+//   「如果我把整个这个对话对应的附件文件夹给删掉了，**就代表这个对话我不想要它这个附件的这个关系了**，
+//     所以说这个的话就不用补了，不要这个对话和附件绑定的这个关系，那就不用补。」
+//   → 两句判据（写进设计稿 §239-250）：
+//     · 文件夹**还在、里面空了**（她剪走了）→ **补**（她还要用）；
+//     · 文件夹**整个不见了**（她删的）→ **不补**，并且**清掉这条对话的附件引用关系**（本体仍在 20_文件库，一件不删）。
+//
+// 这个模块干三件事（都只动内存里的对象，落盘由调用方决定 —— 跟这个工程的既有风格一致）：
+//   ① `detachConversationAttachments` 回收这条对话的**活跃关系**（reason: `shelf-folder-deleted`，
+//      与"删对话"的 `conversation_recycled` **分开**，所以"恢复对话"不会把它复活 —— 她删过就是删过）；
+//   ② 在账本那条对话上记一笔 `attachment_view_detached_at` —— 调度层与补货据此**不再重建**那个文件夹
+//      （否则她删一次、它长回来一次，跟她打架）；
+//   ③ `clearAttachmentViewDetachment` —— **她重新保存那条对话**时把这笔清掉 = "我又要了"。
+//      判据是"她主动要"，不是我们猜。
+//      ⚠️ 2026-09-18 更正：这里原来写"（或点「重建全部附件货架」）"—— **那是错的**：
+//      全工程只有 `runtime/platform-sync.js` 那一处（保存漏斗）会调它，
+//      「重建全部附件货架」既不认这个标记、也不清它。注释已按代码改（别照旧那句话去理解）。
+//
+// ⚠️ 绝不删本体：`assets` / `contents` 一个字都不动（冻结基线《附件删除与关系语义》§一第三行）。
 
 const DETACH_REASON = 'shelf-folder-deleted';
 
@@ -3848,10 +3938,10 @@ function isAttachmentViewDetached(entry = null) {
   return Boolean(entry && entry.attachment_view_detached_at);
 }
 
-
-
-
-
+/**
+ * 把一条对话的附件绑定"解掉"（她删掉了整个货架文件夹）。
+ * @returns {{conversation_uid:string, recycled_relation_keys:string[], changed:boolean}}
+ */
 function detachConversationAttachments({ registry = null, entry = null, conversationUid = '', now = () => new Date().toISOString(), reason = DETACH_REASON } = {}) {
   const uid = String(conversationUid || entry?.conversation_uid || '');
   const recycled = [];
@@ -3875,7 +3965,7 @@ function detachConversationAttachments({ registry = null, entry = null, conversa
   return { conversation_uid: uid, recycled_relation_keys: recycled, changed: recycled.length > 0 || marked };
 }
 
-
+/** 她重新保存这条对话 / 明确要求重建货架 = 又要了 → 清掉那笔标记。返回"我有没有改东西"。 */
 function clearAttachmentViewDetachment(entry = null) {
   if (!entry || !isAttachmentViewDetached(entry)) return false;
   entry.attachment_view_detached_at = null;
@@ -3883,11 +3973,11 @@ function clearAttachmentViewDetachment(entry = null) {
   return true;
 }
 
-
-
-
-
-
+// 「她又把这条对话要回来了」——**只复活"因为货架被删而回收"的那些关系**（2026-09-19 修审计 F05）。
+//   ⚠️ 为什么不能用 `restoreConversationRelations`：那个只认 `conversation_recycled`（删对话带走的）。
+//   ⚠️ 为什么不能"凡是 recycled 就复活"：审计验收写得很清楚 ——
+//     **「明确手动删除的其他关系不能一并被随意复活」**。所以这里**只认 `shelf-folder-deleted` 这一个理由**：
+//     她手动删掉的那条关系（`explicit_relation_delete`）不许被这次保存顺手救回来。
 function reattachConversationAttachments({ registry = null, conversationUid = '', now = () => new Date().toISOString() } = {}) {
   const uid = String(conversationUid || '');
   const restored = [];
@@ -4162,9 +4252,9 @@ function normalizePath(v){return String(v||'').replace(/\\/g,'/').replace(/^\/+|
 function suffix(v){let h=0x811c9dc5;for(const c of String(v||'')){h^=c.charCodeAt(0);h=Math.imul(h,0x01000193)>>>0}return h.toString(16).padStart(8,'0')}
 function displayName(asset,relation){return String(relation?.displayed_filenames?.[0]||asset?.original_filename||asset?.aliases?.[0]||asset?.source_file_id||'attachment.bin')}
 function uniqueName(name,id,used){const safe=safeAttachmentFileName(name,suffix(id)),key=safe.toLowerCase();if(!used.has(key)){used.add(key);return safe}const dot=safe.lastIndexOf('.'),stem=dot>0?safe.slice(0,dot):safe,ext=dot>0?safe.slice(dot):'';const out=`${stem}__${suffix(id)}${ext}`;used.add(out.toLowerCase());return out}
-
-
-
+// relations：可以传**已经按对话挑好的**关系数组（批量刷新时调用方只挑一次）。
+// 不传就照老样子从 registry 里筛——两种写法结果一样，区别只是代价：
+// 真机 282 个对话 × 2 个视图 × 3666 条关系 = 400 万次比对（2026-09-15 实测：光这一步就 1.4 秒）。
 function buildMaterializationPlan({conversationUid,registry,relations=null,destination='',overwritePolicy='skip'}={}){
   const uid=String(conversationUid||''),dest=normalizePath(destination),used=new Set();
   const source=Array.isArray(relations)?relations:Object.values(registry?.relations||{});
@@ -4185,25 +4275,25 @@ module.exports={buildMaterializationPlan};
 const { buildMaterializationPlan } = require('./attachment-materialization-plan');
 const { META_ROOT, META_ATTACHMENTS_PATH, LEGACY_META_ROOT } = require('../storage/meta-paths');
 
-
-
+// CMD 脚本是给 cmd.exe 跑的纯文本，不能 require 常量，所以这里在生成时把规范位置拼进去。
+// 取回助手（.ps1）随账本一起住在 90_工程文件/.ai-chat-flow/ 下。
 const HELPER_RELATIVE_WIN = `${META_ROOT.replace(/\//g, '\\')}\\materialize-attachments.ps1`;
-
-
-
-
-
+// 取货记录（"小纸条"）：一次性取货清空货架时，命令在这里记一笔"哪个文件夹被取空了"。
+// 补货只看这张纸条 —— 没纸条就立刻返回"不用补"。
+// 为什么必须这样（真机 2026-09-15 用户反馈"我一个都没动，为什么转这么久"）：
+// 原来的补货是"每次打开面板就全库体检"——扫 9000+ 条路径 + 逐个读 282 个命令，
+// 有没有取过货都照跑，白白让用户等几分钟。
 const TAKEN_RECORD_RELATIVE_WIN = `${META_ROOT.replace(/\//g, '\\')}\\shelf-taken.jsonl`;
-
+// 取货命令的文件名（ps1 要用它把命令删掉）。和 attachment-view.js 的 ATTACHMENT_CMD_FILE 必须一致。
 const CMD_FILE_NAME = '01 取回全部附件.cmd';
 
 function normalizePath(value) {
   return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 }
 
-
-
-
+// 附件"本体"存放在哪里：新约定是 20_文件库/；账号文件库对账下载回来的落在 文件库/。
+// 两个前缀都必须认 —— 只认 20_文件库/ 会导致对账下回来的文件永远搬不进对话附件文件夹
+// （真机症状：对话附件文件夹里全是 .aicf-ref 占位符，点了"在文件管理器打开"也搬不回来）。
 const CANONICAL_LIBRARY_ROOTS = ['20_文件库/', '文件库/'];
 
 function isCanonicalLibraryPath(value) {
@@ -4609,19 +4699,19 @@ exit 0
 }
 
 function materializerCmd() {
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
+  // 真机 2026-09-14 的两个坑：
+  //   ① 原来写 -ViewDir "%~dp0" 会被结尾反斜杠坑（\\" 吞掉后面的参数）→ 路径里进了引号 →
+  //      Test-Path 报 "Illegal characters in path"。现在先把结尾反斜杠去掉再传，
+  //      并且把 -ViewDir 放到最后一个参数（万一还有别的东西被吞，也不会污染路径）。
+  //   ② PowerShell 侧再兜一层，把用户库里**已经生成好的旧 cmd** 一起救活。
+  // 2026-09-15 新语义（用户拍板）：一次性取货——取完真文件后清空货架（名字牌 + 清单），
+  //   命令自己用完即焚，这样用户回来 Ctrl+A 全选剪走即可。
+  //   · 退出码 0 = 一次性取货完成 → 自毁
+  //   · 退出码 4 = 自检没过、走了老办法 → **不自毁**（文件已取回，货架保留，下次还能再取）
+  //   · 退出码 5 = **恢复凭证没建立起来**（附件取回了、货架一件没删）→ **不自毁**，稍后可以重试
+  //     （2026-09-28 返修单 P0：凭证必须在清货架**之前**确认落盘；落不下来就什么都不清）
+  //   · 退出码 1 = 有失败 → 也不清空
+  //   自毁用的是 cmd 几十年不变的老写法 `(goto) 2>nul & del "%~f0"`（先松开文件句柄再删自己）。
   return `@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\nset "ROOT=%~dp0"\r\n:find_helper\r\nif exist "%ROOT%${HELPER_RELATIVE_WIN}" goto run_helper\r\nfor %%I in ("%ROOT%..") do set "PARENT=%%~fI\\"\r\nif /I "%PARENT%"=="%ROOT%" goto missing_helper\r\nset "ROOT=%PARENT%"\r\ngoto find_helper\r\n:run_helper\r\nset "VIEW=%~dp0"\r\nif "%VIEW:~-1%"=="\\" set "VIEW=%VIEW:~0,-1%"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%${HELPER_RELATIVE_WIN}" -OverwritePolicy Skip -OneShot -ViewDir "%VIEW%"\r\nset "CODE=%ERRORLEVEL%"\r\necho.\r\nif "%CODE%"=="0" goto oneshot_done\r\nif "%CODE%"=="4" goto keep_all\r\nif "%CODE%"=="5" goto keep_all_no_receipt\r\nif "%CODE%"=="6" goto incomplete\r\necho 附件取回没有完全成功，请查看上面的失败原因。\r\ngoto keep_window\r\n:keep_all\r\necho 已使用兼容模式取回附件。占位文件和取回命令保留，之后仍可再次取回。\r\ngoto keep_window\r\n:keep_all_no_receipt\r\necho 这次没有清空取回区 —— 原因见上面那句，可以稍后重试。\r\ngoto keep_window\r\n:incomplete\r\necho 本次未完整取回；文件、清单和取货命令都已保留，请按上方原因处理后重试。\r\n:keep_window\r\necho.\r\necho 按任意键关闭本窗口…\r\npause >nul\r\nexit /b %CODE%\r\n:oneshot_done\r\necho 附件取回完成，可按 Ctrl+A 全选移走。\r\necho 关闭窗口后，本次取回命令将自动移除。\r\necho.\r\necho 按任意键关闭本窗口…\r\npause >nul\r\n(goto) 2>nul & del /f /q "%~f0"\r\n:missing_helper\r\necho 找不到 ${HELPER_RELATIVE_WIN}，无法取回附件。\r\necho.\r\npause\r\nexit /b 2\r\n`;
 }
 
@@ -4641,22 +4731,22 @@ module.exports = { isUserAbandoned,
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// attachment-name-backfill.js — 把「平台当年真的给了名字、但那时没抓到」的名字补回账本
+//
+// 真机背景（2026-09-15 只读核对 katex公式修改 库，用户 backlog 第 1 项）：
+//   她在意的是「20_文件库 里 296 个 file_xxx」。查下来是这样：
+//     · 账本里有 410 个附件没名字（399 个 original_filename 直接是 null），
+//       其中 **401 个是 active** —— 就挂在她正在用的对话上，货架名字牌也丑；
+//     · 但抽查原始数据 60/60 **都有名字**：`payload.mapping.<节点>.message.metadata.attachments[].name`，
+//       例如 image-1789210786984.jpg。
+//   → 不是"平台没给"，是**我们当年抓漏了**（抓取那一步已经修好：见 closure-attachment-name-capture）。
+//     已经建好的库还要本地补一次：重读**本地**原始数据（不联网、不重新下载），
+//     把名字写回账本，再把货架刷一遍，这样名字牌和取回来的文件名都变成真名字。
+//
+// 三条硬规矩：
+//   ① **绝不覆盖**已有的名字：只补空位。（平台当年真这么叫的、她自己改过的，都不能被改写。）
+//   ② **绝不瞎编**：原始数据里真没有名字的，就保持没名字，并如实报数是"原始数据里没有"。
+//   ③ **单个对话失败不许拖垮整体**：老库/已删对话读不到原始数据 → 跳过 + 报数，绝不抛。
 
 const { META_ATTACHMENTS_PATH } = require('../storage/meta-paths');
 const { writeStateJsonWithBackup } = require('../storage/state-json');
@@ -4667,11 +4757,11 @@ const { refreshAllAttachmentViewsForEntry } = require('../library/attachment-vie
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 function decodeJson(bytes) { return JSON.parse(new TextDecoder().decode(bytes)); }
 
-
-
-
-
-
+// 「看着就是没名字」的判据（和 tools/unnamed-attachment-report.cjs 保持一致）：
+// 空 / file_ 开头 / 没有后缀 / 名字就是它自己的 id
+// ⚠️ 后缀长度放到 8（2026-09-17）：真机里有 `第五期_….zip.sha256`、`….js.adapter` 这类**真名字**，
+//   后缀是 6~7 个字符。以前卡在 5 → 每次整理都把它们当成"没名字"重新"补"一遍（其实名字本来就对），
+//   面板上就会白报"补上 9 个附件名字"。判据跟 `library/shelf-tidy.js` 那边保持一致。
 function looksUnnamed(name, asset = {}) {
   const value = String(name || '').trim();
   if (!value) return true;
@@ -4680,20 +4770,20 @@ function looksUnnamed(name, asset = {}) {
   return value === String(asset.source_file_id || '') || value === String(asset.attachment_id || '');
 }
 
-
-
-
-
-
+// 从原始数据里取"文件 id / 指针 → 名字"（只用本地已有的原始文件）
+// ⚠️ 真机上 00_原始 里的文件是**信封**（`{ schema_version, payload: <平台原始响应> }`），
+//    mapping 在 payload 底下。第一版直接读 raw.mapping → 一个名字都找不到，
+//    在真库上预演时才发现（tools/repro-name-backfill-real.cjs 报"会补上 0 个"）。
+//    两种形态都要认：信封（磁盘上的样子）和裸正文（测试/内存里的样子）。
 function rawPayloadOf(raw) {
   if (raw && typeof raw === 'object' && raw.payload && typeof raw.payload === 'object' && raw.payload.mapping) return raw.payload;
   return raw;
 }
 
-
-
-
-
+// 一个 id 的"几种写法"：原样 + 切掉 `?gizmo_id=…` 之后的干净 file id。
+// 为什么要它（2026-09-17 真机）：账本里存的是 `file_x?gizmo_id=g-p-…`，原始里的名字挂在 `file_x` 上，
+//   **按整串比就永远查不到**。切法用产品里现成的那把刀（`chatgpt-attachments.splitFileId`，
+//   下载那条路一直用它；只有"认名字"这条路没走 —— 于是 24 个里 15 个白白补不上）。
 function idKeyVariants(value) {
   const out = [];
   const raw = String(value == null ? '' : value).trim();
@@ -4713,7 +4803,7 @@ function nameMapsFromRaw(raw) {
   for (const candidate of discovery?.candidates || []) {
     const name = String(candidate?.displayed_filename || '').trim();
     if (!name) continue;
-    
+    // 两种写法都登记：这样"账本脏 / 原始干净"和"账本干净 / 原始脏"两个方向都查得到
     for (const key of idKeyVariants(candidate.source_file_id)) byFileId.set(key, name);
     for (const key of idKeyVariants(candidate.source_pointer)) byPointer.set(key, name);
   }
@@ -4727,29 +4817,29 @@ function nameFor(asset, maps) {
   for (const key of idKeyVariants(asset?.source_pointer)) {
     if (maps.byPointer.has(key)) return maps.byPointer.get(key);
   }
-  
+  // 指针里往往含 file id（sediment://file_xxx），再兜一层
   const embedded = String(asset?.source_pointer || '').match(/(file_[A-Za-z0-9_-]+)/);
   if (embedded && maps.byFileId.has(embedded[1])) return maps.byFileId.get(embedded[1]);
   return null;
 }
 
-
+// 只补空位：把新名字并进已有的名字列表（已有的一个都不许丢）
 function mergeNames(existing, name) {
   const values = [...(Array.isArray(existing) ? existing : []), name]
     .map((value) => String(value || '').trim()).filter(Boolean);
   return [...new Set(values)];
 }
 
-
-
-
-
-
-
-
-
-
-
+// 第二个来源（2026-09-17 加）：**本体文件在 `20_文件库` 里现在叫什么**。
+// 为什么它不是"编名字"：3.0.72 早就把 `20_文件库` 里那些 `file_<id>` 本体改成真名字了
+//   （改名时用的就是当年抓到的名字），名字**本来就在她库里**；只是账本那一格 `original_filename`
+//   当年没写上 → 货架名字牌还是 `file_0000…`。照抄磁盘上已经存在的名字 = 让账本跟事实对齐。
+// 真机依据（katex公式修改 只读）：那 24 个"名字退化"的附件里，多数本体的名字其实是好的，
+//   例：`20_文件库/小说三_当前母设定与新对话交接_2026-09-09.md`（27999 字节，文件就在）。
+// 三条不许越界的：
+//   ① 本体名字本身也废（`file_…` / 就是 id）→ **不采纳**，如实报"没有可用名字"；
+//   ② 只在账本那一格是废的时候才采纳（绝不覆盖已有名字）；
+//   ③ 采纳要**标来源**：`original_filename_source`（账本里能分清"平台给的"还是"照磁盘抄的"）。
 const BODY_ROOTS = ['20_文件库/', '文件库/'];
 function basenameOf(value) { return normalizePath(value).split('/').filter(Boolean).at(-1) || ''; }
 
@@ -4760,7 +4850,7 @@ function usableBodyName(name, asset) {
   const sourceId = String(asset?.source_file_id || '');
   const attachmentId = String(asset?.attachment_id || '');
   if (value === sourceId || value === attachmentId) return false;
-  
+  // id 带 `?gizmo_id=…` 的那种也要认出来（同一件东西的两种写法）
   if (sourceId && value === (sourceId.split('?')[0] || '')) return false;
   return true;
 }
@@ -4776,15 +4866,15 @@ function bodyNameFor(asset, registry) {
 }
 
 
-
-
-
-
+// ⚠️ 默认 true 是对的，但**如果调用方接下来还要改 `20_文件库` 里的文件名，就必须传 false**：
+//   货架清单（`00 附件清单.json`）里记的是 `canonical_path`（本体在 20_文件库 的哪个文件），
+//   取货命令就是拿它去 Join-Path 找本体的。先刷货架、再改文件名 → 清单指向一个已经不存在的名字
+//   → 她双击取货会看到"真实文件不存在"。所以：**先把文件名都改完，最后才刷货架。**
 async function backfillAttachmentNames({ io, index = null, registry, refreshShelves = true, onProgress = async () => {}, now = () => new Date().toISOString() } = {}) {
   if (!io || typeof io.write !== 'function') throw new Error('附件名字回填需要 io');
   if (!registry?.assets || !registry?.relations) throw new Error('附件名字回填需要资料库记录');
 
-  
+  // 哪些资产的名字看着不对（只挑这些，别去动正常的）
   const needy = new Map();
   for (const [id, asset] of Object.entries(registry.assets)) {
     if (!looksUnnamed(asset?.original_filename, asset)) continue;
@@ -4807,7 +4897,7 @@ async function backfillAttachmentNames({ io, index = null, registry, refreshShel
     return { ...totals, updates, message: '资料库记录里的附件名字都正常，没有要补的。' };
   }
 
-  
+  // 按对话分组：一个对话只读一次原始数据
   const assetIdsByConversation = new Map();
   for (const relation of Object.values(registry.relations)) {
     const id = String(relation?.attachment_id || '');
@@ -4835,13 +4925,13 @@ async function backfillAttachmentNames({ io, index = null, registry, refreshShel
     for (const assetId of assetIds) {
       const asset = registry.assets[assetId];
       const current = asset?.original_filename;
-      
+      // 已经有正常名字的：一个字节都不动（规矩①）
       if (!looksUnnamed(current, asset)) continue;
       const name = nameFor(asset, maps);
       const fromRaw = Boolean(name) && !looksUnnamed(name, asset);
-      
+      // 原始数据里没有好名字 → 再看一眼**本体文件现在叫什么**（第二个来源，见 bodyNameFor 的说明）
       const fromBody = fromRaw ? null : bodyNameFor(asset, registry);
-      
+      // 两个来源都没有 → 如实报"没有可用名字"（规矩②），绝不瞎编
       if (!fromRaw && !fromBody) { totals.no_name_in_source += 1; continue; }
       const resolved = fromRaw ? name : fromBody;
       const source = fromRaw ? 'platform-raw-metadata' : 'local-body-filename';
@@ -4861,8 +4951,8 @@ async function backfillAttachmentNames({ io, index = null, registry, refreshShel
     }
   }
 
-  
-  
+  // ⚠️ 落盘条件要算上"照本体名字补的"那一类 —— 只算 filled 的话，全靠第二个来源补上的那些
+  //   会**只活在内存里**，下次读账本又变回 `file_0000…`（这个坑在加第二个来源时差点踩上）。
   if (totals.filled + totals.filled_from_body_name) {
     registry.updated_at = now();
     registry.name_backfill = {
@@ -4876,7 +4966,7 @@ async function backfillAttachmentNames({ io, index = null, registry, refreshShel
     await writeStateJsonWithBackup(io, META_ATTACHMENTS_PATH, registry);
   }
 
-  
+  // 名字变了，货架上的名字牌也要跟着变（不然她还是看到 file_0000…）
   if (refreshShelves) {
     for (const uid of [...conversationsWithChanges].sort()) {
       try {
@@ -4951,27 +5041,27 @@ module.exports={sanitize,originLabel,orderLabel,timeLabel,normalizeAttachmentNam
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// attachment-rebuild.js — 从"对话自己记的附件引用"重建「文件 ↔ 对话」关系
+//
+// 真机背景（2026-09-13 katex公式修改 库）：
+//   断电把 7MB 的 attachments.json 写成全 0 → 台账只剩 18 条关系，
+//   而 20_文件库 里躺着 **997 个真文件** → 面板说"附件只保存了十几个"。
+//   **文件都在，账没了**：没有任何地方记着"这个文件属于哪个对话"。
+//
+// 为什么从对话自己的 JSON 重建（规范 基线 01 §1.1 冻结字段）：
+//   JSON 层的 messages[].files 与顶层 files[]（id/size/name/mime_type/source/library_file_id）
+//   就是"这个对话引用了哪些附件"的原始记录 —— 本地、确定、不需要联网。
+//   （靠重新抓一遍既慢，平台很多老文件又已经不给。）
+//
+// 三条规矩：
+//   1) **只做加法**：只新增/更新，绝不删掉台账里已有的资产与关系。
+//   2) **如实**：本体找不到就说找不到（不写 bytes_present），绝不谎报"已保存"。
+//   3) 老格式也认：2.9.85 的 JSON 不是 3.0 标准格式，但引用字段照样读得出来
+//      ——真机已经被"格式门槛"坑过两次，这里不再设门槛。
 
 const { META_ATTACHMENTS_PATH } = require('../storage/meta-paths');
 const { readStateJson, writeStateJsonWithBackup, encodeJson } = require('../storage/state-json');
-
+// 「没有 JSON 时从原始推一份对话」——跟改名/挪分类那边**同一处实现**（她定的"备用电源"）
 const { platformSnapshotFromLocalRaw } = require('../content/content-state');
 const {
   createEmptyAttachmentRegistry,
@@ -4987,7 +5077,7 @@ const LIBRARY_ROOTS = ['20_文件库', '文件库'];
 function decodeJson(bytes) { return JSON.parse(new TextDecoder().decode(bytes)); }
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 
-
+// 对话里记录的附件引用：顶层 files[]（规范冻结字段）+ 每条 message 上的 files[]
 function attachmentReferencesOf(conversation) {
   const out = [];
   const push = (raw, messageId) => {
@@ -5010,15 +5100,20 @@ function attachmentReferencesOf(conversation) {
   for (const message of Array.isArray(conversation?.messages) ? conversation.messages : []) {
     for (const file of Array.isArray(message?.files) ? message.files : []) push(file, message?.message_id || null);
   }
-  
-
-
-
+  /* ⚠️ 2026-10-01（她定的"备用电源"那条）：**3.0 的标准对话把附件记在 `attachments.entities` 里**
+     （`files[]` 那一套是 2.9.85 老格式）—— 两种都得认，缺一种就等于"看不见附件"。
+     为什么现在要加上：她**只留原始**的库里没有 JSON，这一趟是从**原始**推一份对话来读的，
+     而推出来的是 3.0 标准形状 —— 只认 `files[]` 的话，那条路上永远一条引用都找不到。 */
   for (const entity of Array.isArray(conversation?.attachments?.entities) ? conversation.attachments.entities : []) {
     push({
       source_file_id: entity?.source_file_id || null,
-      // 身份是要传下去的，不是只传 file_id。只有 sandbox 指针的附件（60/204 条）
-      // 靠这一格才认得出来；漏了它，重建遇到它们会直接抛错并中止整轮。
+      /* ⚠️ 2026-10-06：身份要**整格**传下去，不是只传 file_id。
+         库里 204 个实体里有 60 个**没有** file_id、只有 `sandbox:` 指针
+         （`source_pointer` / `source_key`，identity_confidence=weak）。
+         只传 file_id 的话这些引用到了 `ensureAttachmentAsset` 就被判成
+         "没有身份证据"并抛错 —— 而重建的主循环当时**没有逐条兜底**，
+         一条这样的引用就让整轮重建全部中止（实测 6 次全失败、0 次成功）。
+         `attachmentAssetId` 本来就有指针分支，把指针带上它就认得。 */
       source_pointer: entity?.source_pointer || entity?.source_key || null,
       name: entity?.original_filename || entity?.displayed_filename || null,
       size_bytes: entity?.size_bytes ?? null,
@@ -5026,8 +5121,8 @@ function attachmentReferencesOf(conversation) {
       source: entity?.direction || null,
     }, null);
   }
-  
-  
+  // 同一个附件会被**两处**记到：顶层 files[] 和某条 message 的 files[]
+  // （规范 §1.1 就是这么冻结的）。必须按附件身份去重，否则数量会翻倍、看起来像"多出了附件"。
   const seen = new Map();
   for (const reference of out) {
     const key = reference.source_file_id
@@ -5040,20 +5135,20 @@ function attachmentReferencesOf(conversation) {
   return [...seen.values()];
 }
 
-
-
-
+// 本地文件名常被加过标记（规范 BC-ATT-002：上传/生成会加 [..] 之类的标记、
+// 平台重名会给第二份改名成 xxx(1).zip）。所以除"原样名字"外再建一份**归一化名字**索引，
+// 只有原样对不上时才用它兜底——真机预演：原样只能对上 379/1273，对不上的多是被装饰过的。
 function normalizedName(value) {
   return String(value || '')
-    .replace(/\.[A-Za-z0-9]{1,8}$/, '')     
-    .replace(/[\[(（【][^\]）)】]{0,24}[\]）)】]/g, ' ') 
-    .replace(/\(\d+\)$/g, ' ')              
+    .replace(/\.[A-Za-z0-9]{1,8}$/, '')     // 去扩展名
+    .replace(/[\[(（【][^\]）)】]{0,24}[\]）)】]/g, ' ') // 去 [..] (..) （..） 【..】 标记
+    .replace(/\(\d+\)$/g, ' ')              // 去平台重名后缀
     .replace(/\s+/g, '')
     .trim()
     .toLowerCase();
 }
 
-
+// 20_文件库 里现有本体的索引：按文件名归档（同名可能有多份）+ 归一化名字兜底
 function indexLibraryBodies(paths) {
   const byName = new Map();
   const byNormalized = new Map();
@@ -5074,8 +5169,8 @@ function indexLibraryBodies(paths) {
   return byName;
 }
 
-
-
+// 本体在不在本地：先按**原样名字**找；不行再用**归一化名字**兜底；
+// 有多个候选时用大小消歧；大小未知则不猜（宁可不认，也不认错）
 function matchBody(byName, reference, sizeOf) {
   const pick = (candidates) => {
     if (!candidates.length) return null;
@@ -5094,10 +5189,10 @@ function matchBody(byName, reference, sizeOf) {
   return pick(normalized.get(normalizedName(reference.name)) || []);
 }
 
-
-
-
-
+// conversationUids：只重建这几条对话的关系（"我就要保存这几条"时用）。
+// 为什么要有它：这一步要**逐对话读一遍它自己的 JSON**（她 282 个对话时是实打实的一趟全库读，
+// 而"只保存这 3 条"根本不需要读别人的）。它是纯本地、只做加法的，收窄不影响正确性：
+// 没收窄到的对话，下次全量"附件补齐"照样会给它们补上。
 async function rebuildAttachmentRelations({ io, index = null, onProgress = async () => {}, now = () => new Date().toISOString(), conversationUids = null, adapter = null } = {}) {
   if (!io) throw new Error('rebuildAttachmentRelations 需要 io');
 
@@ -5120,7 +5215,7 @@ async function rebuildAttachmentRelations({ io, index = null, onProgress = async
   const paths = await io.listPaths();
   const byName = indexLibraryBodies(paths);
   const sizeOf = (path) => {
-    
+    // listPaths 只给路径；大小靠 stat（没有 stat 就当作未知，不猜）
     if (typeof io.stat !== 'function') return NaN;
     return NaN;
   };
@@ -5145,13 +5240,13 @@ async function rebuildAttachmentRelations({ io, index = null, onProgress = async
     if (jsonPath) {
       try { conversation = decodeJson(await io.read(jsonPath)); } catch { conversation = null; }
     }
-    
-
-
-
-
-
-
+    /* ⚠️ 2026-10-01（她定的"备用电源"那条，这一处是**补上的那一半**）：
+       以前这里"没有对话 JSON 就算这条读不出来"（`conversations_unreadable += 1`）——
+       于是她**只留原始**的库里，「补齐附件」一路跑下来**一条关系都重建不出来**，而且只在汇总里
+       记一个"读不出来"的条数（她看不到、也不会懂）。
+       附件引用**原始里就有**（平台返回的那一坨里带着），所以现在照**同一条备用线**走：
+       有 JSON 用 JSON（主路）；没有就拿**原始**让平台整理器推一份（推出来是 3.0 标准形状，
+       `attachmentReferencesOf` 两种形状都认）。两边都拿不到才算真读不出来。 */
     if (!conversation) {
       try {
         conversation = await platformSnapshotFromLocalRaw({ io, indexed: entry, adapter });
@@ -5168,11 +5263,14 @@ async function rebuildAttachmentRelations({ io, index = null, onProgress = async
 
     for (const reference of attachmentReferencesOf(conversation)) {
       totals.references_found += 1;
+      /* ⚠️ 2026-10-06：**每一条各自兜底**。
+         原来这一圈外面没有 try/catch，一条引用抛错就整轮 264 行函数中断，
+         其余对话一条都不重建。所以改成：跳过错的那条、记账、继续。 */
       try {
         // 先算出这条引用真正的资产 id 再判断"是不是新建的"。
         // 原来拿 `chatgpt:${source_file_id}` 去查，而 id 的实际形状是
         // `chatgpt:file:<...>` / `chatgpt:pointer:<hash>`，永远查不到 →
-        // assets_created 每一轮都虚报成"全部新建"（实测虚报 18，实际新增 0）。
+        // assets_created 每一轮都虚报成"全部新建"。
         const assetId = attachmentAssetId({
           platform: 'chatgpt',
           source_file_id: reference.source_file_id,
@@ -5196,7 +5294,7 @@ async function rebuildAttachmentRelations({ io, index = null, onProgress = async
 
         const body = matchBody(byName, reference, sizeOf);
         if (body) {
-          
+          // 只有真的在 20_文件库 里找到本体，才敢写"本地已有"
           bindAssetContent(registry, asset.attachment_id, `local:${body}`, {
             local_path: body,
             bytes_present: true,
@@ -5209,7 +5307,6 @@ async function rebuildAttachmentRelations({ io, index = null, onProgress = async
           totals.bodies_missing += 1;
         }
       } catch (error) {
-        // 一条读不出身份的引用，不该让整轮重建白跑。跳过它、记账、继续下一条。
         totals.references_unresolvable += 1;
         unresolvable.push({
           conversation_uid: uid,
@@ -5268,16 +5365,36 @@ module.exports = { rebuildAttachmentRelations, attachmentReferencesOf, indexLibr
 
 
 
+/* attachment-redundancy.js —— 「补齐文件库备份」（2026-09-30 施工单 §K 第 8 步 / 冻结 §E2）
+ *
+ * 它管的是**冗余副账**：文件库里登记过、但**没有任何 Conversation 引用它**的那些附件的本体。
+ * ⚠️ 这跟「补齐对话附件」是**两条链**，不许混：
+ *     · 那条修的是主账（有活跃引用的），改的是 Conversation 完整率；
+ *     · 这条修的是副账，**不许**碰 Conversation 那本账的任何数字。
+ *
+ * 冻结 §E2 把边界写得很死，逐条都有判据：
+ *   只处理：① frozen 文件库 snapshot 已经知道
+ *          ② 没有 managed Conversation active relation
+ *          ③ 本地 body 缺失
+ *          ④ 有 file id / pointer 可重试
+ *   不得：  ① 发现新的远端附件 ② 扩大分母 ③ 改 Conversation 完整率 ④ 自动挂到 Conversation
+ *
+ * ⭐ 为什么这两组判据是**纯函数**：
+ *   真正跑起来要一座真资料库；把"该不该处理"和"有没有越界"埋在控制器里就只能靠读源码猜，
+ *   而这两件事**恰恰是它唯一的产品价值**。特别是"不得"那四条 ——
+ *   光在注释里写"不许"没有用，要**跑完当场量**、越界了如实报出来。
+ */
 const { missingCategory, fileLibraryRedundancy } = require('../domain/product-invariants');
 
 
+/* 跳过原因（每一件被跳过的都要能点名说清"为什么没补它"） */
 const ORPHAN_SKIP_REASONS = Object.freeze([
-  'has-conversation-reference',   
-  'bytes-present',                
-  'no-retry-pointer',             
-  'platform-unavailable',         
-  'abandoned',                    
-  'skipped-by-policy',            
+  'has-conversation-reference',   // 有活跃引用 → 那是主账的事
+  'bytes-present',                // 本地已经有本体 → 不是缺口
+  'no-retry-pointer',             // 既没有平台文件 id、也没有来源指针 → 拿不回来，不硬试
+  'platform-unavailable',         // 平台当前不可获取（要人工，不是自动）
+  'abandoned',                    // 她确认放弃过 → 结案
+  'skipped-by-policy',            // 她本地删的 / 沙箱中间产物 → 本轮不管
 ]);
 
 
@@ -5286,9 +5403,16 @@ const ORPHAN_SKIP_REASONS = Object.freeze([
 
 
 
+/*
+ * 这一趟该重试哪几件（**只读、不写、不联网**）。
+ * @returns {{retry_asset_ids:string[], skipped:Array<{attachment_id,reason}>, skipped_by_reason:object, total_considered:number}}
+ *   `total_considered` **只数"文件库里登记过的"那一批** —— 没登记进文件库的孤儿压根不在视野里
+ *   （冻结 §E1：管理页不许自己发现新对象），所以它既不进 retry 也不进 skipped。
+ */
 function orphanBackupRepairPlan(indexInput, registryInput = {}) {
   const assets = registryInput?.assets && typeof registryInput.assets === 'object' ? registryInput.assets : {};
   
+  // 「文件库里已经知道的那批」= 登记过标记的 + 账号审计关系带进来的（与 `fileLibraryRedundancy` 同一处判据）
   const registry = fileLibraryRedundancy(indexInput, registryInput);
   const known = new Set([...registry.referenced_asset_ids, ...registry.unreferenced_asset_ids]);
 
@@ -5299,6 +5423,7 @@ function orphanBackupRepairPlan(indexInput, registryInput = {}) {
     if (registry.referenced_asset_ids.includes(id)) { skipped.push({ attachment_id: id, reason: 'has-conversation-reference' }); continue; }
     if (registry.unreferenced_present_asset_ids.includes(id)) { skipped.push({ attachment_id: id, reason: 'bytes-present' }); continue; }
     
+    // 缺口口径用产品自己那一处（不许另写一套"缺不缺"）
     const bucket = missingCategory(asset, 0);
     if (bucket === 'ignored') { skipped.push({ attachment_id: id, reason: 'abandoned' }); continue; }
     if (bucket === 'platform_unavailable') { skipped.push({ attachment_id: id, reason: 'platform-unavailable' }); continue; }
@@ -5313,6 +5438,8 @@ function orphanBackupRepairPlan(indexInput, registryInput = {}) {
 
 
 
+    /* 到这里还剩"机器也许能拿回来"的：必须有**可重试的把手**。
+            什么时候指针也能取了（§K 第 9 步把账号文件库那条编排建起来），这里跟着放宽。 */
     const hasFileId = Boolean(String(asset.source_file_id || '').trim());
     if (hasFileId) retry.push(id);
     else skipped.push({ attachment_id: id, reason: 'no-retry-pointer' });
@@ -5325,6 +5452,7 @@ function orphanBackupRepairPlan(indexInput, registryInput = {}) {
     skipped,
     skipped_by_reason: skippedByReason,
     
+    // ⚠️ 恒等式：考虑过的每一件都要有归属（要么重试、要么说清为什么跳过）
     total_considered: retry.length + skipped.length,
   };
 }
@@ -5342,6 +5470,19 @@ function orphanBackupRepairPlan(indexInput, registryInput = {}) {
 
 
 
+/*
+ * 跑完之后量一遍「不得」那四条（冻结 §E2）。
+ * 传进来的是**两份快照**（跑之前 / 跑之后），所以它不读盘、不依赖任何实现细节，能直接单测。
+ *
+ * 快照形状：`{ asset_ids: string[], referenced_asset_count, missing_asset_count, active_relation_count }`
+ *   · `asset_ids`            —— 台账里的资产 id（**变多 = 发现了新的远端附件**）
+ *   · `referenced_asset_count` —— 主账分母（**变了 = 扩大了分母**）
+ *   · `missing_asset_count`  —— 主账缺口（**变了 = 改了 Conversation 完整率**）
+ *   · `active_relation_count` —— 活跃关系数（**变多 = 自动挂到 Conversation 上了**）
+ * ⚠️ 允许"变少"或"不变"：这一趟只做加法（补本体），**但它也绝不该动这几本账**。
+ *    少了的唯一可能是她自己同时删了东西 —— 那不是违规，所以判据只挡"变多/不等"里
+ *    真正越界的那两类（见下面逐条）。
+ */
 function orphanBackupRepairInvariants({ before = {}, after = {} } = {}) {
   const violations = [];
   const beforeIds = new Set((before.asset_ids || []).map(String));
@@ -5388,6 +5529,7 @@ function orphanBackupRepairInvariants({ before = {}, after = {} } = {}) {
 }
 
 
+/* 给"跑之前 / 跑之后"各拍一张快照（口径只有这一处，控制器只负责调用）。 */
 function orphanRepairSnapshot({ attachmentSummary = null, registry = null, closure = null } = {}) {
   const conversation = attachmentSummary?.views?.conversation || null;
   return {
@@ -5431,6 +5573,23 @@ module.exports = {
 
 
 
+// attachment-review.js — 「平台拿不到的这几件」怎么办（2026-09-18 她拍板要的三件事）
+//
+// 她的原话（意思）：
+//   「如果加这个**明确放弃**（现在叫「**确认放弃**」），那就是百分之百拿到了。」
+//   「我不是说了，加一个功能就是**如果你不信邪**，他会给你一个**清单**，
+//     你直接去**文件库里面搜**看能不能下载下来，明白吗。」
+//
+// 三件事，各有归属（都属**附件线**：管的是本体在不在、能不能拿）：
+//   ⚠️ 2026-10-01（她定的）：**① 「复核一次」整个拿掉了** —— 平台明确不给就是没有，再问一遍没用。
+//      想把"确实拿不到的"从完整性里划掉，走下面 ② 「确认放弃」那一下（要她点头）。
+//   ② **确认放弃**（原来叫"明确放弃"）：她认了 → 结案（标 `ignored`），**记录一律不删**（原始指针、失败历史、每次尝试都留着），
+//      将来想撤销随时能撤销。**绝不许自动放弃**（她的规矩）。
+//   ③ **「不信邪」清单**：给她一份人可读的名单（名字 / 来源对话 / 大小 / 平台文件 id / 为什么没拿到），
+//      她拿着去**网页版文件库**自己搜、自己下载 —— 插件拿不到不代表她拿不到。
+//
+// ⚠️ 这一版只做"算"和"写状态"，不联网（联网由调用方用产品已有的
+//   `retryLibraryAttachmentAssets` 那条通道做，不另造一套下载代码）。
 const { attachmentPlatformUnavailable, attachmentIsSandboxIntermediate, missingCategory, normalAttachmentDebt, conversationAttachmentClosure } = require('../domain/product-invariants');
 const { ENGINEERING_ROOT } = require('../storage/meta-paths');
 
@@ -5442,6 +5601,8 @@ const { ENGINEERING_ROOT } = require('../storage/meta-paths');
 
 
 
+/* 「待找清单」落在哪（**只在这里定义一次**）。
+        会把父目录一层层建出来）—— 有回归测试真的跑了一遍（CHK-002）。 */
 const MANUAL_CHECKLIST_DIR = `${ENGINEERING_ROOT}/待找清单`;
 const MANUAL_CHECKLIST_PATH = `${MANUAL_CHECKLIST_DIR}/附件待找清单.md`;
 
@@ -5451,11 +5612,14 @@ const ABANDON_REASON = 'user-abandoned';
 
 
 
+/* 「补交」队列认这两个目标（施工单 §C1）。
+   （退回就等于"她要冗余副账，插件给了主账"——那种静默替换比报错更坏）。 */
 const MANUAL_SUPPLEMENT_TARGET_KINDS = Object.freeze(['conversation_attachment', 'library_backup']);
 
-function decodeText() { return null; }   
+function decodeText() { return null; }   // 占位：这个模块不读盘
 
 
+// 这一件现在算什么状态（用产品自己的判据，不自己写一套）
 function bucketOf(asset, contents = {}) {
   if (!asset) return 'ledger-missing';
   const content = asset.content_id ? contents[asset.content_id] : null;
@@ -5489,6 +5653,8 @@ function httpCodesOf(asset = {}) {
 
 
 
+/* ── 「补交」队列（2026-09-30 施工单 §K 第 4 步 / 冻结 §C1）──────────────────────────────
+      只是**不数进 `actionable`**（冻结 §6.3 的"改变补交 N"就是这么实现的）。 */
 function manualSupplementQueue({ index = null, registry = null, targetKind = 'conversation_attachment' } = {}) {
   const kind = String(targetKind || '').trim() || 'conversation_attachment';
   if (!MANUAL_SUPPLEMENT_TARGET_KINDS.includes(kind)) {
@@ -5499,6 +5665,7 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
   const conversations = index?.conversations || {};
 
   
+  // 资产 → 它属于哪条对话（跟 ① 那张清单同一个口径：只认活跃关系，一件只认第一条）
   const uidByAsset = new Map();
   for (const relation of Object.values(registry?.relations || {})) {
     if (relation?.state !== 'active') continue;
@@ -5518,10 +5685,14 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
       
       
       
+      // ⚠️ 她确认放弃的那些会被 `conversationAttachmentClosure` 从 `active_relation_asset_ids` 里
+      //    剔掉（判据是 `ignored_by==='user'`），所以上面三个桶**看不到它们** ——
+      //    这一格必须从 closure 单独补回来，否则"放弃过的"会从队列里凭空消失。
       ...(closure.confirmed_abandoned_asset_ids || []),
     ];
   } else {
     
+    // 冗余副账：没有对话引用它的那些（§K 第 8 步那条链的对象）
     ids = [...(debt.orphan_asset_ids || [])];
   }
 
@@ -5530,6 +5701,7 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
     const asset = assets[rawId];
     if (!asset) continue;
     
+    // ⚠️ 已经有本体的**不是欠账**，不进补交队列（哪个桶漏进来都挡在这儿，一处判）
     if (bucketOf(asset, contents) === 'got') continue;
     const uid = uidByAsset.get(rawId) || null;
     const entry = uid ? (conversations[uid] || null) : null;
@@ -5543,11 +5715,14 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
       conversation_title: entry ? String(entry.title || '') : null,
       
       
+      // 「文件库里的节点 id」这套东西**当前不存在**（全工程搜 `library_node_id` 是 0 命中），
+      // 所以不许编一个；真有的两样照实交：平台文件 id + 来源指针。
       file_id: asset.source_file_id || null,
       source_pointer: asset.source_pointer || null,
       size_bytes: asset.size_bytes ?? null,
       mime_type: asset.mime_type || null,
       
+      // 「已知来源指纹」：只从**真有的字段**取，取不到就 null（见上面那段说明）
       source_fingerprint: (content?.sha256 ? String(content.sha256) : null) || (asset.platform_sha256 ? String(asset.platform_sha256) : null) || null,
       bucket: bucketOf(asset, contents),
       error_code: asset.error_code || null,
@@ -5560,6 +5735,7 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
     });
   }
   
+  // 先列"还要她处理的"，再列已经放弃的；同一档里大的在前（她先看大件）
   rows.sort((a, b) => Number(a.abandoned) - Number(b.abandoned)
     || String(a.bucket).localeCompare(String(b.bucket))
     || Number(b.size_bytes || 0) - Number(a.size_bytes || 0));
@@ -5572,6 +5748,7 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
     rows,
     total: rows.length,
     
+    // ⭐ 这一格就是界面要念的那个「补交 N」：机器补不回的里**还需要她动手**的那些
     actionable: rows.length - abandoned,
     abandoned,
     by_bucket: byBucket,
@@ -5580,6 +5757,8 @@ function manualSupplementQueue({ index = null, registry = null, targetKind = 'co
 
 
 
+// ① 「没拿到的那几件」清单（给她看、也给她拿去搜）
+//    只列**被活跃对话引用**的（孤儿不进这张单子：没有对话要它）
 function listUnavailableAttachments({ index = null, registry = null } = {}) {  const assets = registry?.assets || {};
   const contents = registry?.contents || {};
   const relations = registry?.relations || {};
@@ -5622,26 +5801,34 @@ function listUnavailableAttachments({ index = null, registry = null } = {}) {  c
   const byBucket = {};
   for (const row of rows) byBucket[row.bucket] = (byBucket[row.bucket] || 0) + 1;
   
+  // 「上一次做过什么」—— 直接从账本推，**不另存一份状态**
   const latest = (values) => (values.filter(Boolean).sort().pop() || null);
   return {
     rows,
     total: rows.length,
     by_bucket: byBucket,
     
+    // "百分之百拿到了"的算法（她 2026-09-18 的话）：拿到的 + 平台不给且她认了的 = 结清
     unresolved: rows.filter((row) => !row.abandoned && row.bucket !== 'sandbox_intermediate').length,
     abandoned: rows.filter((row) => row.abandoned).length,
     
     
+    // ⚠️ 2026-10-01：「复核过几次 / 最后一次复核」**删掉了** —— 复核整个拿掉（她定的：
+    //   平台明确不给就是没有，再问一遍没用）。「上一次我做了什么」现在只剩**确认放弃**那一笔。
     last_abandon_at: latest(rows.map((row) => row.abandoned_at)),
   };
 }
 
 
+// ③ 「不信邪」清单（人可读，纯函数）：她拿着去网页文件库自己搜
 function manualRetrievalChecklistText({ rows = [], now = () => new Date().toISOString(), libraryName = '' } = {}) {
   const lines = [];
   
   
   
+  // ⚠️ 2026-09-28 附件收尾（施工单 §10）：标题里的口语「平台拿不到」统一成正式文案「当前来源不可获取」。
+  //   正文那句「插件拿不到不代表你拿不到」保留 —— 它正是正式文案要表达的那层意思。
+  //   ⚠️ 只改**屏幕/文档里**这句话；盘上那份清单的**文件名**不动（改名会把她认识的旧文件变成孤儿）。
   lines.push('# 当前来源不可获取的附件 — 你自己去文件库试试');
   lines.push('');
   lines.push(`生成时间：${now()}`);
@@ -5649,6 +5836,8 @@ function manualRetrievalChecklistText({ rows = [], now = () => new Date().toISOS
   lines.push('');
   
   
+  // 施工单 §10 的正式解释在这里落成人话（她给的原文意思见章程：插件已经确认这件附件**存在**，
+  //   但**当前账号 / 当前平台来源**没有提供可下载的本体 → 可以存待找清单、人工找回并交回，或确认放弃）。
   lines.push('这些是插件试过、**当前来源不可获取**的。**当前来源拿不到，不代表你拿不到** ——');
   lines.push('打开 ChatGPT 网页版左侧的「文件库 / 资料库」，用下面的名字搜一下，能搜到就直接下载。');
   
@@ -5656,6 +5845,8 @@ function manualRetrievalChecklistText({ rows = [], now = () => new Date().toISOS
 
 
   lines.push('下载后，请到「管理 → 附件 → 手动补充」选择这个文件。');
+  /* ⚠️ 2026-09-30 施工单 §K 第 6 步 / 冻结 §D：这段**旧流程话术必须换掉**。
+     而且交之前插件会先跟她核对一遍（§K 第 5 步那道验证层）。 */
   lines.push('它会先跟你核对一遍（名字 / 大小 / 内容校验值），**确认了才收下**；对不上会问你。');
   lines.push('');
   lines.push(`一共 ${rows.length} 件：`);
@@ -5685,11 +5876,14 @@ function manualRetrievalChecklistText({ rows = [], now = () => new Date().toISOS
 
 
 
+/* 生成待找清单（**纯函数**：只算 + 只出文本，不读盘不写盘 —— 写盘由调用方做）。
+      有一条回归测试前后对账本做 deepEqual 钉着这件事。 */
 function buildManualRetrievalChecklist({ index = null, registry = null, now = () => new Date().toISOString(), libraryName = '' } = {}) {
   const queue = manualSupplementQueue({ index, registry });
   const rows = queue.rows
     .filter((row) => !row.abandoned && row.bucket !== 'sandbox_intermediate')
     
+    // 人可读清单要的那几格：`pointer` 是这份清单自己的叫法（队列那边叫 `source_pointer`）
     .map((row) => ({ ...row, pointer: row.source_pointer || null }));
   const text = manualRetrievalChecklistText({ rows, now, libraryName });
   return { path: MANUAL_CHECKLIST_PATH, directory: MANUAL_CHECKLIST_DIR, count: rows.length, rows, text, queue_total: queue.total, abandoned: queue.abandoned };
@@ -5700,6 +5894,11 @@ function buildManualRetrievalChecklist({ index = null, registry = null, now = ()
 
 
 
+// ② 「确认放弃」（结案）：她点头之后标 ignored + 记时间和原因，**记录一个字都不删**。
+//    ⚠️ 2026-10-01：名字从「明确放弃」改成「**确认放弃**」（她定的）—— 因为这一步的意思是
+//    "我在跟你说：这几件确实拿不到，我认了，从账里减掉"，不是"我放弃了它们"。
+//    它同时是**分母变小**的唯一开关（判据在 domain/product-invariants.js 的 conversationAttachmentClosure：
+//    只有 `status==='ignored'` 且 `ignored_by==='user'` 才算数）。
 function markAttachmentsAbandoned({ registry = null, attachmentIds = [], now = () => new Date().toISOString(), reason = ABANDON_REASON } = {}) {
   const assets = registry?.assets || {};
   const contents = registry?.contents || {};
@@ -5709,6 +5908,7 @@ function markAttachmentsAbandoned({ registry = null, attachmentIds = [], now = (
     const asset = assets[rawId];
     if (!asset) { skipped.push({ attachment_id: rawId, reason: 'asset-missing' }); continue; }
     
+    // 已经有本体了 → 不许放弃（那是"已经有了"，放弃会把账搞脏）
     if (bucketOf(asset, contents) === 'got') { skipped.push({ attachment_id: rawId, reason: 'already-have-bytes' }); continue; }
     if (String(asset.status || '').toLowerCase() === ABANDONED_STATUS) { skipped.push({ attachment_id: rawId, reason: 'already-abandoned' }); continue; }
     asset.status = ABANDONED_STATUS;
@@ -5724,6 +5924,7 @@ function markAttachmentsAbandoned({ registry = null, attachmentIds = [], now = (
 }
 
 
+// 撤销放弃（她改主意了：清掉 ignored，重新进"可以再试"）
 function restoreAbandonedAttachments({ registry = null, attachmentIds = [], now = () => new Date().toISOString() } = {}) {
   const assets = registry?.assets || {};
   const restored = [];
@@ -5731,7 +5932,7 @@ function restoreAbandonedAttachments({ registry = null, attachmentIds = [], now 
     const asset = assets[rawId];
     if (!asset) continue;
     if (String(asset.status || '').toLowerCase() !== ABANDONED_STATUS) continue;
-    if (asset.ignored_by !== 'user') continue;         
+    if (asset.ignored_by !== 'user') continue;         // 只撤销"她自己放弃"的，不动别的 ignored
     asset.status = 'retryable';
     asset.next_action = 'pending-download';
     asset.actionable = true;
@@ -5741,6 +5942,9 @@ function restoreAbandonedAttachments({ registry = null, attachmentIds = [], now 
     
     
     
+    // ⚠️ 2026-10-01：原来这里写的是 `last_review_at`（那时候"复核"还在，撤销就算一次复核）。
+    //   复核拿掉之后那个字段没人读了 → 换成**它自己的名字**，别拿一个"复核时间"去记"撤销时间"
+    //   （她最烦"记的和做的不是一回事"）。这一笔是"她改主意了"的痕迹，任务日志里也有一条。
     asset.last_restored_at = now();
     restored.push(rawId);
   }
@@ -5751,6 +5955,9 @@ function restoreAbandonedAttachments({ registry = null, attachmentIds = [], now 
 
 
 
+// ⚠️ 2026-10-01：`recordReviewResult`（复核之后记一笔）**删掉了** —— 复核整个拿掉（她定的）。
+//   账本里老数据上还留着 `review_count` / `last_review_at` 那几个字段，**不删**（那是历史记录，
+//   而且删了就说不清"这件以前被复核过几次"）；只是**不再有人写它们**，界面上也不再显示。
 module.exports = {
   ABANDONED_STATUS,
   ABANDON_REASON,
@@ -5809,10 +6016,10 @@ function splitExtension(name) {
 function safeAttachmentFileName(name, sha256) {
   const raw = pathBasename(name);
   let cleaned = raw
-    
-    
-    
-    
+    // 全角句点当后缀分隔符的，改成 ASCII 点 —— 2026-09-17 加。
+    // 真机案例：她库里那份本体叫 `粘贴的 markdown (1)。md`（平台给的名字里用的是全角「。」）。
+    //   Windows 不认「。」当扩展名分隔符 → **双击打不开**，正是她说的"FILE 那类打不开的东西"里的一个。
+    //   只在"结尾那一段"替换（`。` + 1~6 位字母数字），不碰中文正文里的句号。
     .replace(/[。．]([A-Za-z0-9]{1,6})$/, '.$1')
     .replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_')
     .replace(/[. ]+$/g, '')
@@ -6004,17 +6211,17 @@ async function findMovedContentPath({ io, content, checkpoint, cryptoImpl }) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-
-
-
-
+// ── 「她在本地把本体删掉了」必须记在**资产**上（2026-09-28 附件收尾 · 施工单 §6）──────────
+//   为什么不能只记在 content 上：欠账 / 补齐那两套账读的是 `asset.status`（registry），
+//   不读 content 的 local_path —— 只把 content 标成"字节不在了"，asset 还是 `complete`，
+//   它照样进 `retry_download`、被普通保存偷偷下回来（已用探针复现）。
 const LOCAL_DELETED_STATUS = 'local-deleted';
 
 function markAssetsLocallyDeleted(registry, contentId, fromPath, at = null) {
   const changed = [];
   for (const asset of Object.values(registry?.assets || {})) {
     if (asset?.content_id !== contentId) continue;
-    
+    // 「本地已删除」= 关闭态：它不再是"必须自动补齐的欠账"，也不该显示成"能自动补"
     asset.status = LOCAL_DELETED_STATUS;
     asset.processing_state = 'closed';
     asset.actionable = false;
@@ -6026,14 +6233,14 @@ function markAssetsLocallyDeleted(registry, contentId, fromPath, at = null) {
   return changed.filter(Boolean).sort();
 }
 
-
-
-
+// 「重新补回（会联网）」——**只有用户显式发起**才允许走这条（施工单 §6）。
+//   它只做一件事：把她那笔"本地删掉"的决定**撤销**，把资产放回"待获取"，剩下的交给现成的补齐那条路。
+//   ⚠️ 这里**绝不自己下载**：联网那一趟只有保存 / 同步引擎会走（管理站默认只管本地）。
 function restoreLocallyDeletedAttachment(registry, attachmentId, at = null) {
   const asset = registry?.assets?.[String(attachmentId || '')];
   if (!asset) return null;
   if (asset.status !== LOCAL_DELETED_STATUS) return asset;
-  
+  // 与 `asset-engine` 里"正常需要去拿"的那一档对齐（同一套字段，不另发明状态）
   asset.status = 'pending-download';
   asset.processing_state = 'pending';
   asset.actionable = true;
@@ -6147,12 +6354,12 @@ async function reconcileAttachmentFileCheckpoint({
     state:'missing',
     checked_at:at || null,
   };
-  
-  
-  
-  
-  
-  
+  // ⚠️ 2026-09-28 附件收尾（施工单 §6）：**"字节不在了"和"她自己删的"是两件事**，
+  //   以前一律只记成前者（`local_path=null` / `bytes_present=false`），而 asset 还是 `complete`。
+  //   于是欠账那套账（读的是 asset.status）照样把它算成 `retry_download` →
+  //   **普通保存就会偷偷联网把它下回来，跟她打架**（已用探针复现，见 _scratch/probe-local-deleted.cjs）。
+  //   只有 `missingIsUserDelete` 为真（调用方已经证实"看过 20_文件库 + 这条路径确实不在盘上"）才落这笔账；
+  //   说不清是不是她删的 → 一个字都不记，退回原来那条 missing（宁可多试一次，也不冤枉她）。
   const locallyDeleted = missingIsUserDelete === true ? markAssetsLocallyDeleted(registry, contentId, currentPath, at) : [];
   return {
     classification:'missing',
@@ -6165,16 +6372,16 @@ async function reconcileAttachmentFileCheckpoint({
 
 async function scanAttachmentContentStore({ io, registry, now = () => new Date().toISOString(), cryptoImpl = globalThis.crypto } = {}) {
   if (!registry || typeof registry !== 'object') throw new Error('attachment registry required');
-  
-  
-  
+  // 盘上有什么：**只列一次**，既给"她是不是真的删了"当证据，也给下面找账外文件用。
+  //   （原来这里为了找账外文件又列了一遍全库；同一趟列两次没有意义。）
+  //   ⚠️ 列不出来就**让它照原样抛**：不许把"盘读不了"悄悄吞成"什么都没有"。
   let listedPaths = null;
   if (typeof io?.listPaths === 'function') listedPaths = (await io.listPaths()).map(normalizePath);
-  
-  
-  
-  
-  
+  // 「20_文件库 这个本体仓库**看得见吗**」= 能不能解释成"她删了"的前置条件。
+  //   必须把**目录自己**也算上（`20_文件库` 会出现在清单里）：
+  //     · 她把里面的文件删光、只留一个空文件夹 → 看得见 → 那确实是她删的；
+  //     · 整个 `20_文件库` 不见了（换盘 / 网盘掉线 / 权限没了）→ 看不见 → **一个字都不记**，
+  //       退回原来的 missing（施工单 §16-E：扫描不可信时不许把缺失解释成用户删除）。
   const bodyStoreSeen = Boolean(listedPaths) && listedPaths.some((p) => p === '20_文件库' || p.startsWith('20_文件库/'));
   const listed = listedPaths ? new Set(listedPaths) : null;
   const changes = [];
@@ -6183,11 +6390,11 @@ async function scanAttachmentContentStore({ io, registry, now = () => new Date()
     if (content?.superseded_by) continue;
     const checkpoint = registry.file_checkpoint?.[contentId] || null;
     const expectedPath = normalizePath(content?.local_path || checkpoint?.path || content?.last_known_path || '');
-    
-    
-    
-    
-    
+    // 两个条件都要，缺一不许记：
+    //   ① 本体仓库看得见（bodyStoreSeen）
+    //   ② **这条路径确实不在盘上的清单里** ——
+    //      ② 是为了把"文件被别的程序占着、stat 一时读挂了"跟"文件真的没了"分开：
+    //      文件还在的话它会出现在清单里，那就不该算她删了。
     const missingIsUserDelete = bodyStoreSeen
       && Boolean(expectedPath)
       && expectedPath.startsWith('20_文件库/')
@@ -6245,6 +6452,23 @@ module.exports = {
 
 
 
+// library-local-health.js — 「附件三视图」的第 ③ 个：**只看本地**的 `20_文件库` 体检
+//
+// 她 2026-09-29 定的第 ③ 个视角（已冻结 §N3 第 3 条，原话意思）：
+//   「按附件库整体：**本地 `20_文件库` 里有多少内容、多少个附件**」
+// 并且把原来「库对账」里那半截「**本地文件有没有坏 / 丢**」并进这里 ——
+//   判据就是这一条：**账本记着的本体，盘上还在不在、是不是同一份**（大小 + 指纹）。
+//
+// ⚠️ 三条规矩（前两条是她定的，第三条是这一行的立身之本）：
+//   ① **只读本地、一个字节都不联网**（她定的 §N1：管理只管本地磁盘）；
+//   ② **不重复算一份账** —— "盘上还在不在"这件事的判据只有一处：
+//      `assets/attachment-store.js` 的 `scanAttachmentContentStore`（它内部按大小+指纹判）。
+//      这里只把它的结果**翻译成人话与数字**，绝不自己再判一遍；
+//   ③ **"没看过"和"看过了、结果是 0"严格分开**（2026-09-17 的血债：把"不知道"报成"没有"她会慌）。
+//      没扫过就是 `checked:false`，一个数字都不许编。
+//
+// 说明：这一层**故意不做 I/O**（纯函数）—— 扫盘那一步要她点一下才做（她 2026-09-15 定的
+//   "别每次打开面板就把全库走一遍"；`scanAttachmentContentStore` 内部会走一遍全库）。
 const LIBRARY_ROOT = '20_文件库/';
 
 function normalizePath(value) {
@@ -6254,6 +6478,9 @@ function normalizePath(value) {
 
 
 
+// `scanAttachmentContentStore` 给的分类 → 这里要报的话。
+//   `same` = 还在、还是那一份；`missing` = 盘上没了；`content-edited` = 在，但内容跟她存下的对不上；
+//   `move-or-rename` = 还在，但被挪走/改名了（**不是丢**，要分开报，别吓她）。
 const LOST_CLASSES = Object.freeze(['missing']);
 const EDITED_CLASSES = Object.freeze(['content-edited']);
 const MOVED_CLASSES = Object.freeze(['move-or-rename']);
@@ -6264,6 +6491,7 @@ function countBy(list, classes) {
 }
 
 
+// 「记着的那份本体」一共多少件 —— 作废的（superseded_by）不算，它们本来就不该在盘上。
 function liveContents(registry) {
   return Object.values(registry?.contents || {}).filter((content) => !content?.superseded_by);
 }
@@ -6280,29 +6508,34 @@ function libraryLocalHealth({ scan = null, registry = null, libraryPaths = null 
   const scanned = changes.length;
   return {
     
+    // ① 盘上这一格到底有多少东西（她要看的那一半）
     library: {
       checked: inLibrary !== null,
       files: inLibrary ? inLibrary.length : null,
       root: '20_文件库',
     },
     
+    // ② 账本记着的本体：还在几件、丢了几件、坏了几件、被挪走几件
     recorded: {
       total: contents.length,
-      scanned: scan ? scanned : null,     
+      scanned: scan ? scanned : null,     // 这一趟真判过几件（没扫就是 null，不许写成 0）
       same: scan ? scanned - lost - edited - moved : null,
       missing: scan ? lost : null,
       edited: scan ? edited : null,
       moved: scan ? moved : null,
     },
     
+    // ③ 盘上有、账本没记（多出来的）——"多出来"和"丢掉"是两件事，分开报
     untracked: untracked ? untracked.length : null,
     
+    // ④ 这一趟到底看没看过（没看过就一个数字都不许当真）
     checked: Boolean(scan),
     scanned_at: scan?.scanned_at || null,
   };
 }
 
 
+// 让她看得懂的说法。**没看过就如实说"还没看过"**，绝不把"不知道"说成"都是好的"。
 function libraryLocalHealthText(report = {}) {
   if (!report.checked) {
     return {
@@ -6340,40 +6573,40 @@ module.exports = {
 
 'use strict';
 
-
+// 错的话术只有一处（见 runtime/error-report.js 的模块头）：人话 / 你的东西动没动 / 一条出路。
 const errorReport = require('../runtime/error-report');
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// local-repair-once.js — 「第一次打开这个库，自动把该整理的整理一遍」
+//
+// 用户 2026-09-15 的原话（口径）：
+//   「这个东西不应该是自动的吗？」
+//   「主要是你这个代码能不能做到这一点 —— 你把这个库搞得再漂亮有什么用？
+//     别人拿到了，他也拿不到我这个库啊」
+// → 所以这一步必须长在**产品代码**里：任何人装上插件、第一次打开他要用的库，就该自动做一次；
+//   而不是靠谁手工跑一个脚本，也不该要求用户知道去点哪个按钮。
+//
+// 做的四件事（全是本地活儿、**不联网**，顺序不能变）：
+//   ① 补附件名字：只读 `00_原始` 里的原始数据，把「平台当年给了名字、抓取时漏掉」的补回账本
+//      （只补空位、绝不覆盖、绝不瞎编；原始数据里没有的就如实报"没有可用名字"）。
+//   ② `20_文件库` 里 `file_<id>` 形态的**本体文件**改成真名字。
+//      顺序是命门：写新 → 读回校验哈希 → **账本落盘** → 才删旧；账本没落盘一个旧文件都不删。
+//   ③ **安家**（2026-09-17 新加）：读 `00_原始` 认项目归属 → 把对话的四层复制进 `10_项目/<项目名>/`
+//      → 账本写上 `project_memberships` / `project_views`。
+//      —— 3.0 从来没写过这两个字段（她那 41 条是 2.9.85 记的），所以"网页项目里后加的对话永远进不了项目"。
+//   ④ **名字/文件名/项目归属都定下来之后**，才刷货架（分类视图 + 项目视图，**只补缺的**）。
+//      —— 顺序反了，货架清单里的 `canonical_path` 会指向已改名的文件，用户双击取货会看到"真实文件不存在"；
+//         而且项目视图那份货架的位置是从项目归属推出来的，先安家才铺得到项目里去。
+//   ⑤ 最后清掉"放错地方的项目货架"（只删按现在的规矩谁也推不出来、且里面只有生成物的目录）。
+//
+// 为什么"只做一次"（而不是每次打开面板都做）：
+//   ④ 要列全库路径、③ 要读全库原始（她真机 619MB）—— 都属于**全库体检**，每次打开都做会被用户骂
+//   （真机 2026-09-15：她什么都没动却等了一分多钟，就是我写过"每次全库扫 + 逐对话比对"）。
+//   所以这里在账本目录留一个记号 `local-repair-state.json`：做过一次就永远直接返回，
+//   之后只走"纸条补货"那条便宜的路。
+//   ③ 自己另外带一层保险：每条对话认过一次就记 `project_scan`（原始文件的大小+时间戳），
+//   原始没变过就**不再读它**（见 `conversation/project-placement.js`）。
+//
+// 失败怎么办：**不写"做过了"** —— 下次打开还能再试；连续失败到 MAX_AUTO_ATTEMPTS 次就不再自动试，
+//   留给「附件补齐」那个手动入口（那里每一步都有进度和人话反馈）。任何一步失败都不许抛给面板。
 
 const { META_LOCAL_REPAIR_STATE_PATH } = require('../storage/meta-paths');
 const { readStateJson, writeStateJsonWithBackup } = require('../storage/state-json');
@@ -6382,21 +6615,21 @@ const { renameDegenerateBodies } = require('./attachment-body-rename');
 const { refreshAttachmentViewsForRelations, pruneStaleProjectShelves } = require('../library/attachment-view');
 
 const LOCAL_REPAIR_SCHEMA_VERSION = '1.0';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 「整理改法」的修订号（**修法变了就 +1**）。
+// 为什么需要它：记号一旦写成 `done:true`，那台机器就永远不再自动整理 —— 3.0.78 上线当天就发现
+// 「项目视图那一层」还有个洞（对话主路径是分类视图的，推不出项目货架），已经装过 3.0.78 的库
+// 靠 `done:true` 永远补不上。所以记号里带上修订号：**存着的比当前低 → 允许每个库再做一次**。
+//   1 = 3.0.78 首版（补名字 → 改本体名 → 刷货架）
+//   2 = 3.0.79 修好项目货架推导（认账本里的 project_views，主路径是分类视图的对话也能铺上）+ 清错放的货架
+//   3 = 3.0.80 项目视图"有多少条对话就有多少个文件夹"（没有附件、还没货架的成员对话也要铺）
+//   4 = 3.0.85 **安家**：读 `00_原始` 认项目归属，把对话的四层复制进 `10_项目/<项目名>/`
+//       （3.0 从来没写过 `project_memberships`/`project_views`，她那 41 条是 2.9.85 记的；
+//        网页项目里后加的对话因此永远进不了项目 —— 真库只读预演：还有 14 条漏记的）
+//   5 = 3.0.89 **货架收尾**：清掉货架里我们自己留下的备份（`.YL`/清清单/取货命令的 `.bak`、`.tmp`），
+//       并把"名字没后缀、双击打不开的真文件副本"按清单里的附件名补上后缀（只改名、不动内容）
+//   6 = 3.0.92 **项目里那份跟着更新**：家里那份比顶层老 → 跟着换衣服（她 2026-09-17 拍板：
+//       「项目里那份必须跟着更新」「他只要一更新，那他就会被重新分发一次」）。
+//       真库上量到 **135 个文件 / 429.2MB** 这种老副本，这一趟一次性理顺（面板会说换了多少个）。
 const LOCAL_REPAIR_REVISION = 10;
 const MAX_AUTO_ATTEMPTS = 3;
 
@@ -6421,7 +6654,7 @@ function normalizeState(value) {
   return {
     ...base,
     ...value,
-    
+    // 老记号里没有 revision（3.0.78 写的）→ 当成 0：比当前低，于是会再整理一次
     revision: Math.max(0, Number(value.revision || 0) || 0),
     done: value.done === true,
     attempts: Math.max(0, Number(value.attempts || 0) || 0),
@@ -6435,7 +6668,7 @@ async function readLocalRepairState({ io, path = META_LOCAL_REPAIR_STATE_PATH } 
   return normalizeState(read.value);
 }
 
-
+// 该不该跑？（**只读一个小文件**，不列路径、不扫库、不读大账本）
 async function shouldRunLocalRepair({ io, path = META_LOCAL_REPAIR_STATE_PATH } = {}) {
   const state = await readLocalRepairState({ io, path });
   if (state.revision < LOCAL_REPAIR_REVISION) return { run: true, reason: 'new-revision', state };
@@ -6453,7 +6686,7 @@ function messageFor(summary = {}) {
   if (summary.projects_known || summary.project_files_copied) {
     parts.push(`认出 ${summary.projects_known} 条对话有项目、复制了 ${summary.project_files_copied} 个文件进项目`);
   }
-  
+  // 这一条单独说（她 2026-09-17 拍板要的"项目里那份必须跟着更新"）：换了多少个文件要说出来
   if (summary.project_files_refreshed) parts.push(`项目里那份跟着更新了 ${summary.project_files_refreshed} 个文件`);
   if (summary.shelves_refreshed) parts.push(`铺/刷了 ${summary.shelves_refreshed} 个附件取回区`);
   if (summary.shelf_backups_removed || summary.shelf_files_renamed) {
@@ -6465,8 +6698,8 @@ function messageFor(summary = {}) {
       + (summary.fake_project_folders_removed ? `和 ${summary.fake_project_folders_removed} 个空项目文件夹` : ''));
   }
   if (summary.stale_shelves_skipped) parts.push(`${summary.stale_shelves_skipped} 个没敢动（里面有东西，留着让你自己看）`);
-  
-  
+  // ⑦⑧⑨（2026-09-18 加的三步）**必须也说出来** —— 以前只写了数字、没人读，
+  //   于是"搬进门"这件事在她那儿一个字都没有（她 2026-09-18 问"还有没有有入没有出"时抓到的）。
   if (summary.duplicate_shelves_removed || summary.duplicate_shelves_skipped) {
     parts.push(`收掉 ${summary.duplicate_shelves_removed || 0} 个同一条对话重复的附件取回区`
       + (summary.duplicate_shelves_skipped ? `（${summary.duplicate_shelves_skipped} 个没敢动，里面还有东西）` : ''));
@@ -6481,19 +6714,19 @@ function messageFor(summary = {}) {
   }
   if (summary.gate_skipped) parts.push(`归档/已删除里有 ${summary.gate_skipped} 个没搬成（源不在或目标已有东西，原样留着）`);
   if (summary.shelves_missing_before == null ? false : summary.shelves_missing_before === 0) {
-    
+    // 什么都不用干
   }
   return parts.length ? `已自动整理本地数据：${parts.join(' · ')}` : '本地数据已经是最整齐的状态，不用动。';
 }
 
-
-
-
-
-
-
-
-
+/**
+ * 跑一次「第一次自动整理」。调用方要提供：
+ *   readIndex()          → 拿到（可能已缓存的）index
+ *   readRegistry()       → **每次都重新读一份**账本（上一步可能已经改过它）
+ *   persistRegistry(reg) → 把账本落盘（走 writeJsonVerified / writeStateJsonWithBackup）
+ *   onProgress(event)    → 进度（写给任务日志；silent 时不上屏）
+ * 返回 { ran, reason, summary, failures, state }；**永远不抛**。
+ */
 async function runLocalRepairOnce({
   io,
   path = META_LOCAL_REPAIR_STATE_PATH,
@@ -6529,25 +6762,25 @@ async function runLocalRepairOnce({
     stale_shelves_removed: 0,
     stale_shelves_skipped: 0,
     fake_project_folders_removed: 0,
-    
+    // ③ 安家（2026-09-17）：认出来有家的对话 / 真复制进项目的文件 / 跟着换衣服换过的 / 没认出来的
     projects_known: 0,
     projects_failed: 0,
     project_files_copied: 0,
     project_files_refreshed: 0,
     project_skipped_reasons: {},
-    
+    // ⑤ 货架收尾（2026-09-17）：清掉我们自己的备份 / 把打不开的真文件副本按名字改好
     shelf_backups_removed: 0,
     shelf_files_renamed: 0,
     shelf_tidy_skipped: 0,
     shelf_tidy_failed: 0,
-    
+    // ⑩ 03_PDF 那一层补账（2026-09-19）：升级过来的库里 PDF 文件在、账本没记 → 只补账不动文件
     pdf_layer_accounted: 0,
   };
 
   try {
     await onProgress({ phase: 'local-repair-start', message: '第一次打开这个库，正在自动整理本地数据（补名字 → 改文件名 → 认项目归属 → 铺取回区 → 取回区收尾 → 项目里那份跟着更新）…' });
 
-    
+    // ① 补名字（它自己会把账本落盘）
     let backfill = null;
     try {
       const index = await readIndex();
@@ -6565,7 +6798,7 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'name-backfill-failed', message: `补名字没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
+    // ② 改本体文件名（顺序：写新 → 读回校验 → 账本落盘 → 才删旧）
     let rename = null;
     try {
       const registry = await readRegistry();
@@ -6593,11 +6826,11 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'body-rename-failed', message: `改文件名没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
-    
-    
-    
-    
+    // ③ **安家**（2026-09-17 新加，对话线的活）：读 `00_原始` 认项目归属，把四层复制进
+    //    `10_项目/<项目名>/`，并把 `project_memberships` / `project_views` 写进账本。
+    //    为什么必须排在刷货架**之前**：项目视图那份货架的位置是从账本的项目归属推出来的；
+    //    顺序反了，这一趟新认出来的对话**这一趟就没有项目货架**（要等下一次）。
+    //    为什么放在"改本体名"之后：那一步会改文件名，而这里要按**定下来的名字**复制。
     try {
       const index = await readIndex();
       const uids = index?.conversations && typeof index.conversations === 'object' ? Object.keys(index.conversations) : [];
@@ -6611,9 +6844,9 @@ async function runLocalRepairOnce({
             index,
             conversationUids: uids.slice(offset, offset + CHUNK),
             now,
-            
-            
-            
+            // 第一次打开这一趟也要按"顶层更新了 → 家里跟着换"来（她 2026-09-17 拍板的口径）。
+            //   真库上量到的是 **135 个文件 / 429.2MB** 这种"家里比顶层老"的老副本，
+            //   全靠这一趟一次性理顺；之后每次保存只处理那一趟动过的几条。
             refreshExisting: true,
           });
           summary.projects_known += Number(part?.placed_count || 0);
@@ -6625,7 +6858,7 @@ async function runLocalRepairOnce({
           for (const row of part?.skipped || []) {
             summary.project_skipped_reasons[row.reason] = (summary.project_skipped_reasons[row.reason] || 0) + 1;
           }
-          
+          // 分批落盘：她要是中途关掉页面，下一趟接着做（不然几百条白跑）
           if (part?.changed && persistIndex) {
             try { await persistIndex(index); } catch (error) { failures.push({ stage: 'project-placement-persist', message: String(error?.message || error) }); }
           }
@@ -6641,7 +6874,7 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'project-placement-failed', message: `认项目归属没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
+    // ④ 名字/文件名/项目归属都定下来之后，才刷货架（只补缺的：已经对的货架不重写，她取空的货架也不会被重新摆上）
     if (refreshShelves) {
       try {
         const index = await readIndex();
@@ -6660,14 +6893,14 @@ async function runLocalRepairOnce({
       }
     }
 
-    
-    
-    
-    
-    
-    
-    
-    
+    // ⑤ 货架收尾（2026-09-17 加，**产品能力**——任何人打开自己的库都会做一遍）：
+    //    ① 清掉货架里**我们自己生成的备份**（`.YL` 名字牌 / `00 附件清单.json` / `01 取回全部附件.cmd` 的 `.bak`、
+    //       `.tmp`）—— 那些是 2.9.85 那个年代留下的，她 Ctrl+A 剪货时会连它们一起剪进去；
+    //    ② 货架里那种**真文件副本、名字却没有后缀**（取货时复制出来的旧名字副本，双击打不开）→
+    //       照**货架清单里那件附件的名字**把后缀补上，内容一个字节不动。
+    //    ⚠️ 两条底线写在 `library/shelf-tidy.js` 里：只碰我们自己生成的东西（货架**外面**的 `.bak`
+    //       特别是账本备份一个都不许动）；认不出是哪件、或目标名被占了 → 原样不动、如实报。
+    //    排在刷货架**之后**：那时候清单已经是最新的，才能按最新名字改名。
     try {
       const tidy = await require('../library/shelf-tidy').tidyShelves({ io, onProgress });
       summary.shelf_backups_removed = Number(tidy?.backups_removed || 0);
@@ -6680,11 +6913,11 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'shelf-tidy-failed', message: `附件取回区收尾没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
-    
-    
-    
-    
+    // ⑥ 把"放错地方的项目货架"清掉（**这是修 3.0.78 自己造的坑**）：
+    //    上一版把**分类标签**当项目名，真机上造出 62 个谁也不要的货架目录；
+    //    留着它们不只是难看 —— 补货是按目录找对话的，推不出来的目录一旦被取空就再也不补货。
+    //    只删"按现在的规矩谁也推不出来 + 目录里只有生成物"的目录；有一个别的文件就跳过（那是她没剪走的真附件）。
+    //    排在刷货架**之后**：先把她该有的货架铺好，再清多出来的，中途出错也不会两头空。
     try {
       const index = await readIndex();
       const prune = await pruneStaleProjectShelves({ io, index });
@@ -6706,13 +6939,13 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'stale-shelves-failed', message: `清错放的附件取回区没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
-    
-    
-    
-    
-    
-    
+    // ⑦ **收掉同一条对话多余的货架**（2026-09-18 加，修的是我们自己造的坑）：
+    //    她真库上现在有 2 条对话各有两个货架（其中一个是"货架里套了一层同名货架"）——
+    //    审计把它们判成"需要你决定"，于是她**每次保存**都会看到
+    //    「1 个对话因本地未决变化未进入本轮」，而那不是她的动作、也没有可决定的东西。
+    //    规矩（照 3.0.79）：账本认的那几个永远不动；只收"里面只有我们生成的东西"的；
+    //    里面还摆着她没剪走的真文件 → 一个字节不动并如实报；认不出属于谁 → 留着。
+    //    排在第⑥步之后：先清掉放错地方的、再清重复的，顺序不影响判据（两边都只看账本+盘）。
     try {
       const index = await readIndex();
       const { cleanDuplicateShelves } = require('../library/duplicate-shelf-cleanup');
@@ -6733,17 +6966,17 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'duplicate-shelves-failed', message: `清多余附件取回区没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
-    
-    
-    
-    
-    
+    // ⑧ **把加深的路径理平**（2026-09-18 加，修的是"假移动"缺陷留下的历史遗留）：
+    //    规范是"每个内容层 = 分类文件夹 → **平铺的对话单文件**"，她库上有 1 条（《封面标题策划》）
+    //    被存成了"一条对话一个文件夹"（`00_原始/未归类/<主干>/<主干>.raw.json`），货架也套了一层。
+    //    形状不一致 → 审计判"需要她决定" → 她**每次保存**都看到「1 个对话因本地未决变化未进入本轮」。
+    //    规矩：只在形状确实是加深时动；目标位置已有东西 → 不动并如实报；先复制→回读校验→账本落盘→才删旧；
+    //    货架嵌套只有全是我们的生成物时才收（里面还摆着她的真文件 → 一个字不动）。
     try {
       const index = await readIndex();
       const { flattenConversationPaths, planLayerFlattening, planShelfFlattening } = require('../library/flatten-nested-paths');
-      
-      
+      // 先做纯判据筛一遍（不碰盘），再把**全库路径扫一次**传给需要处理的那几条 ——
+      //   绝不"每条对话扫一遍全库"（那是 2026-09-15「保存慢」的病根形状）。
       const needsFlatten = Object.entries(index?.conversations || {}).filter(([, entry]) => (
         entry && entry.local_state !== 'deleted' && (planLayerFlattening(entry).length > 0 || planShelfFlattening(entry))
       ));
@@ -6765,12 +6998,12 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'flatten-paths-failed', message: `理平路径没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
-    
-    
-    
-    
-    
+    // ⑨ **把「归档 / 已删除」从分类里搬进门**（2026-09-18，按她"看意义"的口径）：
+    //    她的话：「**既然我已经归档了**，那我就不希望我在我自己的分类里面看到它，**应该按 GPT 那样子走**」。
+    //    改之前她库上 `00_原始` 下面是"交流 / 健身 / 占卜 / **已删除** / **归档** / 播客 / …"——
+    //    那两个跟她自己的分类并排混在一起。现在归档的住 `11_归档/<层>/<原分类>/…`、删掉的住 `12_已删除/<层>/…`；
+    //    搬完把空掉的"归档/已删除"分类目录收掉（她库里 134 条归档 + 3 条已删除）。
+    //    规矩：目标已有东西就不动；先复制→回读校验→记账→才删旧；货架（含她没剪走的真文件）整格跟着走。
     try {
       const index = await readIndex();
       const { migrateAllToGates } = require('../library/gate-migration');
@@ -6796,10 +7029,10 @@ async function runLocalRepairOnce({
       await onProgress({ phase: 'gates-failed', message: `搬归档/已删除进门没做成：${errorReport.friendlyError(error)}` });
     }
 
-    
-    
-    
-    
+    // ⑩ **把 `03_PDF` 那一层补进账本**（2026-09-19，按她"在 2.9.85 的基础上理解 3.0"的口径）：
+    //    2.9.85 就有 PDF 那一层，但 **2.9.85 → 3.0 就地接手那条链一个字的 `pdf_path` 都没写** ——
+    //    用户升级之后 PDF 文件还在盘上，3.0 账本却不认它们（提取会说"还没有 PDF 阅读层"，那是假话）。
+    //    这一步只**补账**：只认盘上确实存在的同名 `.pdf`，一个字节的内容都不动（不重渲、不删、不改名）。
     try {
       const index = await readIndex();
       const { planPdfLayerAccounting, applyPdfLayerAccounting } = require('../library/pdf-layer');
@@ -6818,7 +7051,7 @@ async function runLocalRepairOnce({
     }
 
     const at = now();
-    
+    // 换了修订号（新修法）→ 上一次的失败次数不算数，从零重新数
     const baseAttempts = decision.reason === 'new-revision' ? 0 : decision.state.attempts;
     const next = failures.length
       ? {
@@ -6847,7 +7080,7 @@ async function runLocalRepairOnce({
     await onProgress({ phase: failures.length ? 'local-repair-partial' : 'local-repair-done', message, ...summary });
     return { ran: true, reason: decision.reason, summary, failures, message, state: next };
   } catch (error) {
-    
+    // 兜底：连记号都写不下去也不许抛给面板
     return { ran: true, reason: decision.reason, summary, failures: [...failures, { stage: 'unknown', message: String(error?.message || error) }], message: '本地整理没做成，下次打开再试。' };
   } finally {
     inFlight = false;
@@ -6875,34 +7108,34 @@ module.exports = {
 
 'use strict';
 
+// manual-claim.js — 「我下载好了，交给它」：把她自己下载下来的文件**发一张身份牌**（2026-09-18）
+//
+// 她的口径（原话意思）：「你如果真的不信邪，那就去下载下来 —— **下载下来要有一个登记**。
+//   有这个登记就等于**被纳入了**。因为它**不归这个东西管**，所以你必须给它一个**身份牌**；
+//   给了身份牌它就能被管住了。到时候你要剪切、要什么乱七八糟的，它就比较方便了。」
+//   她也说清这是**兜底**：「你说真的，你下不来就下不来了，你能下的他基本上都能抓到了。」
+//
+// 所以这条路只干一件事：**她已经把文件拿到手了**，插件替它补上"身份"——
+//   算内容指纹 → 本体落 `20_文件库`（写后读回核对）→ 账本记 content 并挂到那件 asset 上 →
+//   挂回那条对话的关系（平台拿不到的那几件本来就有关系）→ 刷两边货架。
+//   从此它跟别的附件**一模一样**：能取货（名字牌 + 取货命令）、能对账、能算数。
+//
+// ⚠️ **这个模块只"建议"是哪一件，绝不替她决定**（她的规矩：判据只建议、由她点头）。
+//   它给的理由必须是人话（名字像 / 大小一模一样 / 名字被下载器改过），方便她一眼判断。
+//   **拿不准就明说不准**：`confident:false` + 候选列表，让她自己挑，绝不猜着写。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 浏览器/下载器会改名字：`报告.pdf` → `报告 (1).pdf`、`报告(2).pdf`、`报告 - 副本.pdf`
+//   去掉这些尾巴再比 —— 但**只用于打分**，不用来改账本里的名字（原名列进 aliases，见 actions 那边）。
 function normalizeDownloadName(value) {
   let name = String(value || '')
     .replace(/\\/g, '/').split('/').pop()
     .replace(/\s+/g, ' ')
     .trim();
-  
+  // 一遍只能剥一层（`报告 (1) (2).pdf` 这种是下过两次的）→ 剥到不动为止（最多 5 遍，防死循环）
   for (let i = 0; i < 5; i += 1) {
     const next = name
-      .replace(/\s*[（(]\s*\d+\s*[)）]\s*(?=\.[A-Za-z0-9]{1,8}$|$)/, '')   
-      .replace(/\s*-\s*副本(?=\.[A-Za-z0-9]{1,8}$|$)/, '')                  
+      .replace(/\s*[（(]\s*\d+\s*[)）]\s*(?=\.[A-Za-z0-9]{1,8}$|$)/, '')   // 报告 (1).pdf / 报告(2)
+      .replace(/\s*-\s*副本(?=\.[A-Za-z0-9]{1,8}$|$)/, '')                  // 报告 - 副本.pdf
       .trim();
     if (next === name) break;
     name = next;
@@ -6915,7 +7148,7 @@ function extensionOf(value) {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 }
 
-
+// 给候选打一个分（**只用来排序 + 写理由**，不是判据）
 function scoreCandidate({ candidate, row }) {
   const reasons = [];
   let score = 0;
@@ -6941,23 +7174,23 @@ function scoreCandidate({ candidate, row }) {
   return { score, reasons, sizeConflicts };
 }
 
-
-
-
-
-
-
+/**
+ * 她交来一个文件 → 排序好的建议（**不写任何东西、不做任何决定**）。
+ * @returns {{confident:boolean, best:object|null, candidates:Array, reason:string}}
+ *   `confident` = 只有一个高置信候选（名字一模一样，或名字接近 + 大小一模一样）时才 true。
+ *   其余情况一律 `false`，让她自己挑（含"一个候选都没有"）。
+ */
 function planManualAttachmentClaim({ rows = [], candidate = {} } = {}) {
   const list = (rows || []).filter((row) => row && row.attachment_id);
-  
+  // 施工单 §10 正式文案：口语「平台拿不到」统一成「当前来源不可获取」（这条 reason 会显示给她）
   if (!list.length) return { confident: false, best: null, candidates: [], reason: '没有"当前来源不可获取"的附件可以认领' };
   const scored = list.map((row) => ({ row, ...scoreCandidate({ candidate, row }) }))
     .sort((a, b) => b.score - a.score || String(a.row.name).localeCompare(String(b.row.name)));
   const best = scored[0];
   const runnerUp = scored[1] || null;
-  
-  
-  
+  // "明显最好" + **大小不打架** 才算 confident。
+  //   为什么大小打架就不许自信：名字可能撞（两条对话都有"报告.pdf"），而她交给你的文件大小对不上
+  //   往往意味着"选错文件了"—— 这时候让她自己挑，比替她写进账本强（猜错就是把 A 的东西安到 B 头上）。
   const clearlyBest = !best.sizeConflicts
     && (best.score >= 100 || (best.score >= 60 && best.score - (runnerUp?.score ?? -999) >= 30));
   return {
@@ -6975,11 +7208,11 @@ function planManualAttachmentClaim({ rows = [], candidate = {} } = {}) {
   };
 }
 
-
-
-
-
-
+// 「这件附件挂在哪条对话上」——**必须按附件关系账本查**（2026-09-19 修审计 F09）。
+//   ⚠️ 我第一版是去"平台拿不到的这几件"那张单子里找的 —— 那张单子在附件**已经拿到**之后
+//   就**不再列它**了（`bucketOf === 'got'` 会被过滤掉）。于是"人工补件成功入库"之后，
+//   查不到那一行 → 报出「这件在账本里没有挂到任何对话上」—— **明明挂着，却报没挂**（自己把自己骗了）。
+//   判据改成直接看关系账本：只要有一条**活跃关系**，就是挂着的；关系被她回收过（recycled）另说。
 function conversationUidForAttachment({ registry = null, attachmentId = '' } = {}) {
   const id = String(attachmentId || '');
   if (!registry || !id) return { conversation_uid: '', relation_key: null, reason: 'no-registry' };
@@ -6992,7 +7225,7 @@ function conversationUidForAttachment({ registry = null, attachmentId = '' } = {
   return { conversation_uid: '', relation_key: null, reason: relations.length ? 'relation-unknown-state' : 'no-relation' };
 }
 
-
+// 交回来的东西"能不能算数"：空文件 / 明显不是文件的一律拦下来（宁可让她重选，不许写一个坏本体进库）
 function manualClaimRejection({ bytes = null, fileName = '' } = {}) {
   const size = bytes?.byteLength ?? 0;
   if (!fileName) return '未保存文件名';
@@ -7000,23 +7233,23 @@ function manualClaimRejection({ bytes = null, fileName = '' } = {}) {
   return null;
 }
 
+/* ── 验证层（2026-09-30 施工单 §K 第 5 步 / 冻结 §C2、§6.2）────────────────────────────
+   ⭐ 这一步修的是**真会出错**的地方：
+      以前她交回一个**名字一样、内容却不同**的文件，会被**静默当成补交成功**
+      （老实现只比文件名 + "非空"）。冻结 §C2 的原话：「**不能把 mismatch 写成 exact match**；
+      必须保留 expected / selected 证据」。
 
+   四档口径（每一条都有回归测试钉着）：
+     · `exact`        名字 + 类型 + 大小 + **指纹**全对得上 —— 能证明就是同一份字节
+     · `compatible`   有对得上的证据，但**指纹不知道** → 只能说"相容"，**不许说 exact**
+     · `mismatch`     有任何一处对不上（大小 / 类型 / 指纹）→ 必须拦住，等她点头
+     · `unverifiable` 账本里一条可比线索都没有 → 如实说"验不了"，**不许乐观判成 compatible**
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+   ⚠️ 「不知道」和「对得上」是两回事：所有比较结果都用 `true / false / null` 三态表达，
+      `null` = 没得比。**绝不把 null 当成 true**（那是乐观谎，比不知道更坏）。
+   ⚠️ `expected_sha256` 只从**真有的字段**取（`content.sha256` / `asset.platform_sha256`）。
+      当前数据模型里"缺字节"的资产几乎没有这两个 —— 那就如实交 null，
+      于是绝大多数真实情形会落在 `compatible`。**这是实话，不是缺陷**。 */
 const MANUAL_CLAIM_LEVELS = Object.freeze(['exact', 'compatible', 'mismatch', 'unverifiable']);
 
 function positiveNumberOrNull(value) {
@@ -7027,28 +7260,28 @@ function positiveNumberOrNull(value) {
 function inspectManualAttachmentClaim({ asset = null, content = null, fileName = '', sizeBytes = null, selectedSha256 = null } = {}) {
   const reasons = [];
 
-  
+  // ① 名字
   const expectedName = String(asset?.original_filename || asset?.aliases?.[0] || '').trim() || null;
   const givenName = String(fileName || '').trim() || null;
   const nameSame = (expectedName && givenName) ? normalizeDownloadName(expectedName) === normalizeDownloadName(givenName) : null;
   if (nameSame === true) reasons.push('名字跟资料库记录里的一模一样（去掉下载器加的 " (1)" 之后）');
   else if (nameSame === false) reasons.push(`名字对不上（你给的是 ${givenName}，资料库记录记的是 ${expectedName}）`);
 
-  
+  // ② 类型（看扩展名；账本里 mime_type 常常是空的，只看它会把"不知道"说成"不一样"）
   const expectedExt = extensionOf(expectedName || '') || null;
   const givenExt = extensionOf(givenName || '') || null;
   const typeSame = (expectedExt && givenExt) ? expectedExt === givenExt : null;
   if (typeSame === true) reasons.push(`类型一样（.${givenExt}）`);
   else if (typeSame === false) reasons.push(`类型不一样（你给的是 .${givenExt}，资料库记录记的是 .${expectedExt}）`);
 
-  
+  // ③ 大小
   const expectedSize = positiveNumberOrNull(asset?.size_bytes);
   const givenSize = positiveNumberOrNull(sizeBytes);
   const sizeSame = (expectedSize != null && givenSize != null) ? expectedSize === givenSize : null;
   if (sizeSame === true) reasons.push('大小一模一样');
   else if (sizeSame === false) reasons.push(`大小不一样（你给的是 ${givenSize} 字节，资料库记录记的是 ${expectedSize} 字节）`);
 
-  
+  // ④ 内容指纹
   const expectedSha = (content?.sha256 ? String(content.sha256) : null)
     || (asset?.platform_sha256 ? String(asset.platform_sha256) : null) || null;
   const givenSha = selectedSha256 ? String(selectedSha256).toLowerCase() : null;
@@ -7083,11 +7316,11 @@ function inspectManualAttachmentClaim({ asset = null, content = null, fileName =
   };
 }
 
-
-
-
-
-
+/* 把这次认领的痕迹写在这一件资产上（冻结 §C2 点名的那几格）。
+   ⚠️⚠️ **绝不动 `platform_sha256`** —— 那是"平台当年那一份"的唯一证据；
+      她交的这份自己的指纹记在 `manual_claim_selected_sha256` 里，两件事不许混。
+   ⚠️ `manual_claim_verification` 记的是**当时验出来的档位**，不是"最后算不算过关"：
+      哪怕她点了人工确认接手，mismatch 这件事也要如实留着（冻结 §C2：不能把 mismatch 写成 exact）。 */
 function applyManualClaimTrace(asset, { inspection = null, userConfirmed = false, at = null } = {}) {
   if (!asset || typeof asset !== 'object') return asset;
   const level = String(inspection?.verification_level || '');
@@ -7192,7 +7425,7 @@ module.exports = core;
 
 'use strict';
 
-
+// 错的话术只有一处（见 runtime/error-report.js 的模块头）：人话 / 你的东西动没动 / 一条出路。
 const errorReport = require('../runtime/error-report');
 const { META_ROOT } = require('../storage/meta-paths');
 
@@ -7280,36 +7513,36 @@ function normalizeSurfaceStat(value) {
     last_modified: Number.isFinite(lastModified) && lastModified > 0 ? lastModified : 0,
   };
 }
-
-
-
-
-
+/* ⚠️ 2026-10-01（她定的"备用电源"那条，这一处是"按开着哪几层判"的那一半）：
+   以前这里要求**JSON 和 Markdown 两份都在**才记得出"表面没变"（`if (!jsonPath || !markdownPath) return null;`），
+   于是她**关掉任一层**之后，那条"表面没变就走快路"**静默失效**（每次保存都去深读正文 —— 慢，而且她不知道为什么）。
+   现在改成：**有哪几份就记哪几份**（她开着 Markdown 就记 Markdown）；一份都没有才返回 null
+   （那种情况说明她只留原始 —— 那就没有"表面"这一说，老老实实走深检查）。 */
 async function captureLocalSurfaceMetadata(io, indexed) {
   if (!io || typeof io.stat !== 'function') return null;
   const paths = { json: pathFromIndex(indexed, 'json'), markdown: pathFromIndex(indexed, 'markdown') };
   const out = {};
   for (const [kind, path] of Object.entries(paths)) {
-    if (!path) continue;            
+    if (!path) continue;            // 她**没留这一层**（关掉了）→ 不参与比较（这不是"改过"）
     let stat = null;
     try { stat = await io.stat(path); } catch { stat = null; }
     const normalized = normalizeSurfaceStat(stat);
-    
-    
+    // ⚠️ **有路径、却读不到**（文件被她挪走/删了）→ 如实记一条 null："这一份不见了"，
+    //     那**不能算"没改过"**（删文件也是本地改动）—— 见下面的判据。
     out[kind] = normalized || null;
   }
   return Object.keys(out).length ? out : null;
 }
-
-
-
-
-
+/* 「跟上次保存时的样子一样吗」——**只比两边都有的那几份**（她关掉的那一层不比，也就不拿它当依据）。
+   ⚠️ 三条边界（都是"不许拿比不了当没变"）：
+     · `stored` 里有、`current` 里**没这个键** → 她**关掉了那一层** → 跳过（不算改过）；
+     · `stored` 里有、`current` 里是 **null** → 那一份**不见了**（她删/挪了）→ **不算没改**；
+     · 一份能比的都没有 → false（回去深读，宁可慢一次）。 */
 function localSurfaceMetadataMatches(stored, current) {
   const same = (a, b) => {
     if (Number(a.size) !== Number(b.size)) return false;
-    
-    
+    // Real File objects expose lastModified. If a runtime cannot provide it, do not
+    // claim a fast-path match from size alone; fall back to deep inspection.
     const am = Number(a.last_modified || 0), bm = Number(b.last_modified || 0);
     return am > 0 && bm > 0 && am === bm;
   };
@@ -7423,12 +7656,12 @@ async function platformSnapshotFromLocalRaw({ io, indexed, adapter }) {
     throw error;
   }
   if (!envelope.payload) {
-    
-    
-    
-    
-    
-    
+    // 2.9.85 的 00_原始/*.raw.json **本身就是**一份标准化档案
+    // （实测 283 个文件里 281 个如此：{schema_version, conversation_id, messages:[{message_id,role,occurred_at,content:"字符串",files}], raw:{mapping}, …}），
+    // 不是 3.0 那种 {payload, capture} 信封。原来这里一律判"Raw 信封没有 payload"就抛，
+    // 于是老库里每一个对话在附件补齐的第一步就被记一次失败（真机实测能复现：
+    // content_baseline_raw_invalid: content baseline Raw envelope has no payload）。
+    // 老档案要按"老格式 → 标准对话"转，转不动才如实报错。
     if (envelope.conversation_id && Array.isArray(envelope.messages)) {
       const converted = legacyArchiveToStandardConversation(envelope, { sourceState: indexed?.source_state || 'unknown' });
       converted.classification = clone(classificationFor(indexed));
@@ -7497,7 +7730,7 @@ async function inspectLocalHumanEdits({ io, indexed, adapter, now = () => new Da
       content_state_path: loaded?.path || contentStatePath(indexed.conversation_uid),
     };
   }
-
+  // 只如实标记"这是老格式、需要 3.0 重写一遍"，下次提交时正常升级成标准格式。
   let legacyLocalJson = null;
   if (currentJson != null) {
     try { legacyLocalJson = JSON.parse(currentJson); } catch { legacyLocalJson = null; }
@@ -7558,19 +7791,19 @@ async function inspectLocalHumanEdits({ io, indexed, adapter, now = () => new Da
     content_state_path: loaded?.path || contentStatePath(indexed.conversation_uid),
   };
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 「读之前先看一眼她在文件管理器里改过的正文」（2026-09-19，审计 F10，P1）
+//
+// 她的现场（P19）：内容状态文件早就存在 → 她随后在 Markdown 里加了内容 → **没有先再保存一次**，
+//   直接去"提取" → 提取出来的组合版**缺了新加的那段**。根因：`readConversationViews` 优先用
+//   既存 content state（那是上一次保存的快照），提取入口没有"先接收磁盘上的最新人工编辑"这一步。
+//
+// 这一趟**只读、只算、不写**（提取不许改库：她 2026-09-18 定的"包里怎么改，库里一个字节不动"）：
+//   · 没有内容状态 → 根本不存在"过期快照"这回事（提取本来就照盘上那份 JSON 走）→ 什么都不做；
+//   · 两份表示（JSON/Markdown）的**大小+时间戳跟上次保存时一模一样** → 一个字节都没动过，
+//     连读都不用读（这一步是 stat，不是读整篇，所以她选 3 条也只花 3 条的钱）；
+//   · 真动过 → 跑一次 `inspectLocalHumanEdits`，把**最新的**人工贡献交出去给提取那条链用。
+// ⚠️ 只看这一次选中的对话（审计原话："不得为了 3 条提取要求全库同步"）——调用方逐条调。
+// ⚠️ 有冲突 / 核不动 → **不许猜**：如实报回去，让调用方说清楚"这一趟用的是账上那一版"。
 async function inspectLocalEditsForRead({ io, indexed, adapter = null, now = () => new Date().toISOString() } = {}) {
   const base = { checked: false, changed: false, contributions: null, conflicts: [], reason: '', error_code: null, message: null };
   const loaded = await loadContentState(io, indexed);
@@ -7668,13 +7901,13 @@ function mergePreparedWithPlatform({ prepared, nextPlatform, sourceIdentity = nu
   });
   return { ok: true, conflicts: [], contributions, composed, state, conflict_resolution_applied: checked.conflicts.length > 0 };
 }
-
-
-
-
-
-
-
+// 内容状态只认"标准对话"。可本地那份 01_JSON 在老库里是 **2.9.85 格式**
+// （真机 katex公式修改：280/282 个文件都是，消息形如 {role,text,files}），
+// commitLocalRewrite 在没有 content-state 时正是拿它当 platformSnapshot 传进来。
+// 不转就会在 renderStandardMarkdown/compose 这里抛
+//   Standard Conversation invalid: … messages[0..N].content
+// ——真机附件补齐连续 7 次整轮失败就是这句。所以进本模块前先转成标准格式；
+// 转不动（真的坏了）就照原样交给下游报错，不静默糊过去。
 function standardPlatformSnapshot(value) {
   if (!value || typeof value !== 'object') return value;
   try { assertStandardConversation(value); return value; }
@@ -8109,9 +8342,9 @@ function parseJsonComment(line, prefix) {
   const json = trimmed.slice(prefix.length, -3).trim();
   try { return JSON.parse(json); } catch { return null; }
 }
-
-
-
+// 去掉开头那行「> **人工补充/修正/删除**」标记。
+// ⚠️ 2026-10-01：顺手把**掐掉了几行**一起交出去 —— 报"错在第几行"要按整份文件数，
+//   掐掉的行不补回来，那个行号就是错的（比不报还坏）。
 function stripHumanLabel(body) {
   const lines = String(body || '').split('\n');
   let dropped = 0;
@@ -8120,8 +8353,8 @@ function stripHumanLabel(body) {
   while (lines.length && !lines[0].trim()) { lines.shift(); dropped += 1; }
   return { text: normalizeBody(lines.join('\n')), dropped };
 }
-
-
+// `baseLine` = 这段正文在**整份文件**里的第一行是第几行（不知道就传 0）。
+// 给了它，报出来的错才带"文件第几行"；不给就只有"这段正文内部第几行"（`fence_line`）。
 function parseMarkdownBlocks(body, { baseLine = 0 } = {}) {
   const source = normalizeBody(body);
   if (!source) return [];
@@ -8160,28 +8393,28 @@ function parseMarkdownBlocks(body, { baseLine = 0 } = {}) {
     code.lines.push(line);
   }
   if (code) {
-    
+    // Unclosed code fence is unsafe: preserving the local file is better than guessing.
     const error = new Error('Markdown code fence is not closed');
     error.code = 'local_markdown_parse_failed';
-    
-    
-    error.fence_line = fenceLine;                        
-    if (Number.isFinite(baseLine) && baseLine > 0) error.line = baseLine + fenceLine - 1;  
+    // ⚠️ 2026-10-01（她定的三件套）：光说"读不懂"没有用 —— **要说出是第几行**，
+    //   她才知道回去改哪一处（`runtime/error-report.js` 会把这句附在最后）。
+    error.fence_line = fenceLine;                        // 这段正文内部的第几行（给日志）
+    if (Number.isFinite(baseLine) && baseLine > 0) error.line = baseLine + fenceLine - 1;  // 整份文件的第几行（给她）
     error.fence = fence;
     throw error;
   }
   flushText();
   return canonicalBlocks(blocks);
 }
-
-
-
-
-
-
-
-
-
+// 「你改的那份 JSON 坏在第几行」——只做一件事：把引擎给的**位置**换成行号。
+//   ⚠️ 2026-10-01 实测（Node 24 / V8）：`JSON.parse` 的报错里**既没有 position、也没有 line**，
+//   只有一段围出来的原文：
+//     `Unexpected token ',', ..."1,\n  \"b\": ,\n}" is not valid JSON`
+//   那段 snippet 的切法对着 V8 的 JsonParser 实测过，是固定的：
+//     · 原文 ≤ 20 字节 → 整段给出来（这时位置推不出来 → **返回 null，不编一个行号**）；
+//     · 否则取 `[错处-10, 错处+10]`，被截掉的一侧补 `...`。
+//   所以：**只要前缀有 `...`，错处就正好在 snippet 开头往后 10 个字符** → 精确。
+//   老引擎（带 `at position N` 或 `(line N column M)`）照旧认。
 function lineAtPosition(text, offset) {
   const source = String(text ?? '');
   if (!Number.isFinite(offset) || offset < 0 || offset > source.length) return null;
@@ -8200,15 +8433,15 @@ function jsonErrorLine(error, text) {
   const positional = message.match(/at position\s+(\d+)/i);
   if (positional) return lineAtPosition(text, Number(positional[1]));
   const source = String(text ?? '');
-  
-  
+  // 形状：`Unexpected token 'X', ..."<围出来的那一段>"... is not valid JSON`
+  // ⚠️ token 自己就可能是逗号（`','`），所以**不能用"逗号之前"去切**（第一版就是这么写错的）。
   const snippetMatch = /^Unexpected token '(.*?)', (\.\.\.)?"([\s\S]*?)"(\.\.\.)? is not valid JSON$/.exec(message);
   if (!snippetMatch) return null;
   const [, token, truncatedFront, rawSnippet, truncatedBack] = snippetMatch;
-  if (truncatedFront !== '...') return null; 
+  if (truncatedFront !== '...') return null; // 整段给出来的（原文很短）：位置推不出来，**不许编一个行号**
   const snippet = unescapeJsonSnippet(rawSnippet);
-  
-  
+  // snippet 可能在文件里出现好几次 → **只认"往后数 10 个字符正好是报出来的那个字符"**那一次；
+  // 一次都对不上就返回 null（宁可不报行号，也不报一个错的害她白找）。
   let searchFrom = 0;
   while (searchFrom <= source.length) {
     const at = source.indexOf(snippet, searchFrom);
@@ -8216,7 +8449,7 @@ function jsonErrorLine(error, text) {
     if (source[at + 10] === unescapeJsonSnippet(token)) return lineAtPosition(source, at + 10);
     searchFrom = at + 1;
   }
-  
+  // 后缀也被截掉了（`..."` 结尾）时，最后一个字符可能对不齐，允许用"最后一个候选"兜一次。
   if (truncatedBack === '...') {
     const at = source.lastIndexOf(snippet);
     if (at >= 0) return lineAtPosition(source, at + 10);
@@ -8224,8 +8457,8 @@ function jsonErrorLine(error, text) {
   return null;
 }
 
-
-
+// 「读她改过的那一份时没读懂」——**九处 catch 走同一个出口**（以前是九份各写一遍的对象字面量，
+// 于是后来想加"第几行"就得改九遍，漏一处就没行号）。
 function editScanFailure(error, fallbackCode) {
   return {
     ok: false,
@@ -8309,10 +8542,10 @@ function parseMarkdownDocument(text, baselineConversation = null) {
   function flush() {
     if (!active) return;
     const body = normalizeBody(active.lines.join('\n'));
-    
-    
-    
-    
+    // ⚠️ 2026-10-01（她定的三件套）：**这一段的正文从文件第几行开始**。
+    //   她回去要在编辑器里改那一处，所以报的必须是**整份文件的行号**，
+    //   不是"这一段正文内部的第几行"（那个数她拿去找根本对不上）。
+    //   `normalizeBody` 会掐掉开头的空行，所以这里把掐掉的那几行补回来。
     const bodyLine = Number.isFinite(active.start_line) ? active.start_line + firstContentOffset(active.lines) : null;
     const stripped = stripHumanLabel(body);
     if (active.kind === 'message') {
@@ -8330,7 +8563,7 @@ function parseMarkdownDocument(text, baselineConversation = null) {
 
   for (; index < lines.length; index++) {
     const line = lines[index];
-    
+    // 这以后新建的每一段，正文都从**下一行**开始（`index` 是 0 基 → 行号是 index + 2）。
     const bodyStartsAt = index + 2;
     if (!active && /^#\s+/.test(line) && !/^##\s+/.test(line)) continue;
     const messageMeta = parseJsonComment(line, '<!-- ai-chat-flow:message ');
@@ -8368,14 +8601,14 @@ function parseMarkdownDocument(text, baselineConversation = null) {
       continue;
     }
     if (active) { active.lines.push(line); continue; }
-    
-    
-    
-    
-    
-    
-    
-    
+    // ⚠️ 2026-09-19 抓到的真缺陷（F01 的身份牌带出来的）：**机器标记行不是她的正文**。
+    //   `render/standard.js` 从这一版起在标题下面写一行 HTML 注释身份牌
+    //   （`<!-- ai-chat-flow:conversation id="…" platform="…" -->`，修审计 F01 用的，渲染出来看不见）。
+    //   它落在任何 `##` 标题之前 → 老代码掉进下面那个 "loose" 分支 → 而 `detectMarkdownEdits`
+    //   把 `current.loose` 里**每一条都当成她新加的一段**（从不跟基线比）→ 于是：
+    //   一份**一个字节都没改过**的 Markdown 也会被读出"她加了一段"，内容就是那行注释本身。
+    //   后果（真会伤到她）：每次检查都冒出一条人工贡献 → 永远"有变化"（天天黄色欠账）、
+    //   提取包里混进一行注释当正文。所以：我们自己的标记行**直接跳过**，不进内容。
     if (/^<!--\s*ai-chat-flow:/.test(line.trim())) continue;
     if (line.trim()) active = { kind: 'loose', after_message_id: lastMessageId, lines: [line], start_line: index + 1 };
   }
@@ -8508,7 +8741,7 @@ function detectMarkdownEdits({ currentText, baselineText, baselineConversation, 
   for (const [id, before] of baselineById) {
     const after = currentById.get(id);
     if (!after) {
-      
+      // If the baseline itself represents a human deletion, its hidden marker keeps it out of baseline.messages.
       candidates.push(contributionForDelete(id, 'markdown', { now }));
       continue;
     }
@@ -8522,8 +8755,8 @@ function detectMarkdownEdits({ currentText, baselineText, baselineConversation, 
       const rawSuffix = afterBody.slice(start + beforeBody.length);
       const prefix = normalizeBody(rawPrefix);
       const suffix = normalizeBody(rawSuffix);
-      
-      
+      // Treat a clearly separated paragraph as an added human note. Same-line edits
+      // are modifications of the platform semantic unit, not accidental "adds".
       const prefixSeparated = prefix && /\n\s*\n$/.test(rawPrefix);
       const suffixSeparated = suffix && /^\s*\n\s*\n/.test(rawSuffix);
       if (prefixSeparated) candidates.push(contributionForAdd(parseMarkdownBlocks(prefix), 'markdown', { beforeMessageId: id, now }));
@@ -8531,9 +8764,9 @@ function detectMarkdownEdits({ currentText, baselineText, baselineConversation, 
       if (prefixSeparated || suffixSeparated) continue;
     }
     try {
-      
-      
-      
+      // ⚠️ 2026-10-01：带上"这段正文在整份文件里从第几行开始"（`body_line`），
+      //   报出来的行号才是她能在编辑器里找到的那一行。整段切出来的小片（prefix/suffix）
+      //   不给 baseLine —— 那种地方本来就没有准确行号，**宁可只报"这一段内部第几行"，也不编一个**。
       const beforeBlocks = parseMarkdownBlocks(beforeBody, { baseLine: before.body_line || 0 });
       const afterBlocks = parseMarkdownBlocks(afterBody, { baseLine: after.body_line || 0 });
       const beforeText = singleTextBody(beforeBlocks);
@@ -8544,7 +8777,7 @@ function detectMarkdownEdits({ currentText, baselineText, baselineConversation, 
     }
     catch (error) { return editScanFailure(error, 'local_markdown_parse_failed'); }
   }
-  
+  // New headed sections that do not belong to the machine baseline are human additions.
   let previousKnown = null;
   const baselineIds = new Set(baselineById.keys());
   for (const section of current.messages) {
@@ -8573,9 +8806,9 @@ function detectMarkdownEdits({ currentText, baselineText, baselineConversation, 
     try { candidates.push(contributionForAdd(parseMarkdownBlocks(item.body, { baseLine: item.body_line || 0 }), 'markdown', { afterMessageId: item.after_message_id, now })); }
     catch (error) { return editScanFailure(error, 'local_markdown_parse_failed'); }
   }
-  
-  
-  
+  // ⚠️ 基线里本来就有的"游离段落"不许再报一次（2026-09-19）：
+  //   老代码把 `current.loose` 里**每一条**都当成她新加的一段。只要基线里也有同样一段
+  //   （比如她上次加的内容已经被记下来了），这句话就会**每检查一次报一次** —— 天天欠账。
   const baselineLoose = new Set((baseline.loose || []).map((item) => normalizeBody(item.body)));
   for (const loose of current.loose) {
     if (!loose.body) continue;
@@ -8601,18 +8834,18 @@ function detectJsonEdits({ currentText, baselineConversation, now = () => new Da
   let current;
   try { current = JSON.parse(String(currentText ?? '')); }
   catch (error) {
-    
-    
-    
+    // ⚠️ 2026-10-01（她定的三件套）：JSON 的报错原来只有一句英文 —— 她回去也不知道改哪一行。
+    //   `JSON.parse` 的新版报错里带 `(line 12 column 3)`，老版带 `at position 412`；
+    //   两种都换成"第几行"挂到 error 上（换算用**同一份原文**，不许猜）。
     const line = jsonErrorLine(error, currentText);
     return editScanFailure(Object.assign(error, line ? { line } : {}), 'local_json_parse_failed');
   }
   const invalid = validateCurrentJson(current);
   if (invalid) {
-    
-    
-    
-    
+    // 老库（2.9.85）的 01_JSON 是 {role,text,files} 那种老格式，天生没有 3.0 的 content 块。
+    // 老格式 = 那个年代根本没有"人工贡献"这层，所以正确读法是"没有人工编辑"，不是"文件坏了"。
+    // 原来一律判 local_json_semantic_invalid → 附件补齐在每个老对话上都会被打回
+    // （真机复现见 tools/probe-legacy-repair-path.cjs），整个库永远补不完。
     if (looksLikeLegacyConversation(current)) {
       return { ok: true, candidates: [], retractions: [], legacy_format: true, legacy_note: '老格式 JSON：2.9.85 时代没有人工贡献层，视作没有人工编辑' };
     }
@@ -8685,42 +8918,42 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// project-placement.js — **对话线的"安家"那一段**：读原始 → 认项目 → 安到项目里
+//
+// 她 2026-09-17 的原话（架构口径）：
+//   「有项目就把项目也拉回来……**对话线那个项目是在对话线里面的。**
+//     他去管哪些东西去读那个原始，哪些东西是在项目里面给他安到项目里面去。」
+//   「换衣服是什么时候才换呢？是他更新了之后才会换衣服的。」
+//
+// 为什么要有这个模块（源码级事实，不是猜）：
+//   `project_memberships` / `project_views` 这两个字段在 3.0 里**只有读的地方、没有写的地方**
+//   （`library/attachment-view.js` 读它，`sync/normal-sync.js` 的 `makeIndexEntry` 只是原样留着）。
+//   所以她库里那 41 条项目归属是 **2.9.85 那一代记的**；网页项目里后来加进去的对话，
+//   **永远不会有项目归属 → 永远进不了 `10_项目/`**（项目文件夹里货架不全的唯一根因）。
+//
+// 真库预演（`tools/repro-project-membership-real.cjs`，只读，2026-09-17）：
+//   · 从 `00_原始` 的 `gizmo_id` / `conversation_template_id` 认项目 id，跟 2.9.85 记的 **41/41 一致**
+//     （推导规则对了才可能全中）；另外又找出 **14 条**账本漏记的。
+//   · 294 条对话的原始一共 619MB / 6.8 秒 —— 所以**绝对不能每趟都重读**（见下面"看过就记下"）。
+//   · 网页项目快照（`quick-catalog-snapshot.json`）里有 id→名字，但**只覆盖 200 条里的 198 行**，
+//     有 96 条对话它根本没有 → **不能只靠快照**，得回到原始。她的话：「全部的字段都在原始里面」。
+//
+// 三条纪律（跟 `library/view-dispatcher.js` 一个路子，但归属不同的线）：
+//   ① **只认账本/原始里的项目归属**；项目名只在网页项目快照里查，**查不到名字就不铺**（宁缺勿错）。
+//      绝不许拿分类路径里的文件夹名当项目名 —— 那是 3.0.79 的血债。
+//   ② **四层内容是对话线的活**；`04_附件`（货架/清单/名字牌）是附件线的活，这里**一个字都不写**。
+//   ③ **永远不抛**：一条出问题不许拦下别的（它是跑在保存链后面的一段活）。
 
 const { META_QUICK_CATALOG_SNAPSHOT_PATH } = require('../storage/meta-paths');
 
 const PROJECT_ROOT = '10_项目';
 
-
-
-
-
-
-
+// 项目视图里那四层（冻结规范《目录总规范_3.0》§四：项目里有 N 条对话 → 每层 N 个文件）。
+// ⚠️ `00_原始` 在项目视图里的扩展名是 `.json`（不是顶层的 `.raw.json`）—— 这是照 2.9.85 真机数据来的：
+//   她库里 `10_项目/视频文案制作/00_原始/实验流水线验收__52fb13.json` 与账本 `project_views[].path` 一致。
+/* ⚠️ 2026-09-30（她定的 §V5）：项目视图里这几层的**目录名是跟着层号走的**（她排的位置）。
+   所以这里只留"有哪几层、什么后缀"，名字每次现问 `layer-numbering.currentDirs()`。
+   默认 = 现在的样子（00_原始 / 01_JSON / 02_Markdown / 03_PDF），2.9.85 的库一个字节不变。 */
 const layerNumbering = require('../library/layer-numbering');
 const PROJECT_LAYER_DEFS = [
   { kind: 'raw', extension: '.json' },
@@ -8733,9 +8966,9 @@ function projectLayers() {
   return PROJECT_LAYER_DEFS.map((def) => ({ ...def, directory: dirs[def.kind] }));
 };
 
-
-
-
+// 判别字段（2026-09-17 对照实验）：消息节点的 `metadata.gizmo_id` / `conversation_template_id` 是项目 id，
+//   **不在项目里的是 null**。只认长得像项目 id 的（`g-p-…`）—— 附件 id 里也夹着 `gizmo_id=g-p-…`
+//   （那是自定义 GPT 的作用域），所以**光有形状还不够**，必须能在网页项目清单里查到名字才算数。
 const MARKER_KEYS = new Set(['gizmo_id', 'conversation_template_id', 'project_id']);
 const PROJECT_ID_SHAPE = /^g-p-[0-9a-f]{8,}$/i;
 
@@ -8763,8 +8996,8 @@ function basename(value) {
   return normalizePath(value).split('/').filter(Boolean).at(-1) || '';
 }
 
-
-
+// 对话在"文件名主干"上长什么样：`封面制作__2d6a07`（顶层四层同名，只有扩展名不同）。
+// 优先拿 `01_JSON` 那一份（它是干净的），没有就退回别的；`00_原始` 的 `.raw.json` 要削两层。
 function stemForEntry(entry) {
   for (const kind of ['json', 'markdown', 'pdf', 'raw', 'word']) {
     const name = basename(pathFromEntry(entry, kind));
@@ -8820,7 +9053,7 @@ function reconcileProjectViews(entry) {
   return true;
 }
 
-
+// 递归找项目 id（原始是个大信封，项目 id 藏在每个消息节点的 metadata 里）
 function collectProjectIds(value, out) {
   if (value === null || typeof value !== 'object') return out;
   if (Array.isArray(value)) { for (const item of value) collectProjectIds(item, out); return out; }
@@ -8838,7 +9071,7 @@ function projectIdsInRaw(rawJson) {
   return [...collectProjectIds(rawJson, new Set())];
 }
 
-
+// 项目 id → 名字（**唯一**来源：网页项目快照）。快照里一个项目都没有 → 空表 → 谁都不铺。
 function projectNameIndex(snapshot) {
   const names = new Map();
   const groups = snapshot?.projects_by_source && typeof snapshot.projects_by_source === 'object' ? snapshot.projects_by_source : {};
@@ -8856,7 +9089,7 @@ function membershipOf(entry) {
   return { id: first?.id ? String(first.id) : '', name: first?.name ? String(first.name) : '' };
 }
 
-
+// 账本里记着这个项目的哪几层视图（老库 2.9.85 记过；**路径要沿用，不许改名**）
 function recordedViewsFor(entry, { projectId, projectName }) {
   const out = new Map();
   for (const view of Array.isArray(entry?.project_views) ? entry.project_views : []) {
@@ -8881,25 +9114,25 @@ async function existsOrFalse(io, relativePath) {
   try { return await io.exists(relativePath); } catch { return false; }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 「看过就记下」：原始文件没变（大小+时间戳都一样）就别再读它一遍。
+//   她真库原始 619MB —— 每开一次面板重读一遍是不可接受的；而按 `update_time` 判断也不够，
+//   因为"平台改了、我们还没重抓"这件事本地原始根本反映不出来（重抓了文件才会变）。
+// 「家里那份要不要跟着换衣服」—— **唯一的判据**（2026-09-17 她拍板的口径）：
+//
+//   她的话：「项目里那份必须跟着更新」「他只要来了新人，他只要一更新，那他就会被重新分发一次」
+//          「换衣服是什么时候才换呢？是他更新了之后才会换衣服的」。
+//
+// 所以规矩是「**顶层那份更新了 → 家里那份跟着换**」，判据看修改时间：
+//   · 顶层比家里**新**（时间更晚）→ 换（顶层才是现在的真相；这也是"更新了才换衣服"）；
+//   · 时间**一样**但大小不同 → 也换一次（两边必须是同一份，否则她交叉看会看到两个版本）；
+//   · 家里**更新或一样新且大小相同** → **一个字节都不动**（能不动就不动）。
+//
+// ⚠️ 为什么不看"谁更大"：2026-09-17 在真库上量过，2.9.85 当年复制进项目的那 41 条，
+//   四层全都跟顶层对不上，而且**两边都有更大的**（`实验流水线验收` 顶层 raw 4.8MB / 项目里 6.7MB；
+//   `小说三交接` 顶层 raw 8.1MB / 项目里 1.1MB）—— 说明那两份**不是同一种东西的两个副本**
+//   （项目里那份是老一代的包装，内容被装了两遍，所以更大）。**"更大"不等于"更全"**，
+//   所以谁也不许拿大小当判据；只认"谁更新"。
+//   真库实测：需要跟着换的就是那 **135 个文件 / 429.2MB**，全都是"家里比顶层老"。
 function decideRefresh({ refreshExisting = false, sourceStat = null, targetStat = null } = {}) {
   if (!refreshExisting) return { refresh: false, reason: 'refresh-disabled' };
   if (!sourceStat || !targetStat) return { refresh: false, reason: 'stat-unavailable' };
@@ -8930,18 +9163,18 @@ function setIfChanged(entry, key, value) {
   return true;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * 给这一批对话"安家"：认项目 → 四层复制进 `10_项目/<项目名>/` → 账本记上归属和视图路径。
+ *
+ * @param {object}   p
+ * @param {object}   p.io                必需
+ * @param {object}   p.index             账本（会**就地**改，改没改由 `changed` 说）
+ * @param {string[]} p.conversationUids  **这一趟动过的**那几条对话（空数组 = 什么都不做）
+ * @param {object}   [p.snapshot]        网页项目快照；不传就自己去账本目录读
+ * @param {Function} [p.now]
+ * @param {Function} [p.onProgress]
+ * @returns {Promise<object>} 数目如实报，永不抛
+ */
 async function placeConversationsIntoProjects({
   io,
   index = null,
@@ -8958,7 +9191,7 @@ async function placeConversationsIntoProjects({
   const uids = [...new Set((conversationUids || []).map(String).filter(Boolean))].sort();
   if (!uids.length) return { ...empty };
 
-  
+  // 网页项目快照：只有它知道"项目 id 叫什么名字"。读不到 → 一个项目名都查不到 → 一条都不铺（宁缺勿错）。
   let snapshotValue = snapshot;
   let snapshotError = null;
   if (snapshotValue === undefined) {
@@ -8984,15 +9217,15 @@ async function placeConversationsIntoProjects({
       let projectName = recorded.name;
       let scanUpdate = null;
 
-      
-      
-      
-      
-      
-      
+      // ⚠️⚠️ 2026-09-19 修审计 F17（P1）：**原始才是权威**，账本里那条归属只是"上次看到的"。
+      //   审计的现场（P25）：她在网页里把这条对话**移到项目 B** 了，原始已经指向 B，
+      //   可账本里还记着 A —— 老代码只要账本里有 id 就**再不看原始** →
+      //   本地永远归 A、项目视图也永远铺在 A 那边（转移/移出根本不生效）。
+      //   `project_scan` 那套缓存是"看过就记下"（她真机原始 619MB，每趟重读不可接受）：
+      //   缓存**能复用**（原始没变过）就用缓存里的结论，同样当权威；变了才真去读那份原始。
       const rawPath = pathFromEntry(entry, 'raw');
       const scan = entry.project_scan || null;
-      let rawProjectId = null;                                  
+      let rawProjectId = null;                                  // null = 查不出来（不是"没有项目"）
       if (await scanIsReusable({ io, scan, rawPath })) {
         rawProjectId = scan.project_id ? String(scan.project_id) : '';
       } else if (rawPath) {
@@ -9014,7 +9247,7 @@ async function placeConversationsIntoProjects({
       if (rawProjectId !== null) {
         const rawValue = String(rawProjectId || '');
         if (rawValue !== String(projectId || '')) {
-          
+          // 加入 / 移出 / 转移：**以原始为准**（名字待会儿重新查，不许沿用旧项目名）
           membershipChange = { from: projectId ? { id: projectId, name: projectName } : null, to: rawValue, kind: !rawValue ? 'removed' : (projectId ? 'transferred' : 'joined') };
           projectId = rawValue;
           projectName = '';
@@ -9022,11 +9255,11 @@ async function placeConversationsIntoProjects({
       }
 
       if (!projectId) {
-        
+        // 不属于任何项目 —— **不许硬写一个空归属**给人看（那是假话）；只记住"这条看过了"。
         if (scanUpdate) changed = setIfChanged(entry, 'project_scan', scanUpdate) || changed;
-        
-        
-        
+        // ⚠️ 2026-09-19 修审计 F17：**她在网页里把这条移出项目了**（原始不再带项目 id）——
+        //   账本里那条旧归属必须清掉，否则它永远"属于 A 项目"、项目视图永远铺在 A 那边。
+        //   家里（`10_项目/A/…`）那几份**原样留着**：删她的文件不是我们该替她做的决定（宁可多一份，也不许少一份）。
         if (membershipChange && membershipChange.kind === 'removed') {
           changed = setIfChanged(entry, 'project_memberships', []) || changed;
           skipped.push({ conversation_uid: uid, reason: 'project-removed', from: membershipChange.from, note: '旧的项目视图文件原样留着（没删），需要的话你自己收' });
@@ -9038,23 +9271,23 @@ async function placeConversationsIntoProjects({
 
       if (!projectName) projectName = names.get(projectId) || '';
       if (!projectName) {
-        
+        // 有 id、查不到名字 → **不铺**（宁缺勿错：编一个项目名就会造出假项目文件夹，2026-09-15 的血债）。
         if (scanUpdate) changed = setIfChanged(entry, 'project_scan', scanUpdate) || changed;
-        
-        
-        
+        // ⚠️ 原始说它换项目了、可新项目名查不到 —— 这时候**不许**让账本继续写着旧项目（那就是 F17 的"用旧的"）。
+        //   只有"账本原本记着一个项目"这种情况才动它：把旧归属**清成空**（我们确实不知道它现在叫什么，
+        //   但也**绝不再声称它属于 A**）。原本就没归属的（新对话）照老规矩——一个字段都不写。
         if (membershipChange?.from) changed = setIfChanged(entry, 'project_memberships', []) || changed;
         skipped.push({ conversation_uid: uid, reason: 'project-name-unknown', project_id: projectId, membership_change: membershipChange });
         continue;
       }
       if (scanUpdate) { scanUpdate.project_name = projectName; changed = setIfChanged(entry, 'project_scan', scanUpdate) || changed; }
 
-      
+      // 家里已经有的那份沿用它，**不许因为标题后来变了就又复制一份出来**（那会变成一条对话两个文件）。
       const row = { conversation_uid: uid, project_id: projectId, project_name: projectName, copied: [], refreshed: [], kept: [], keep_reasons: [], missing: [] };
-      
-      
-      
-      
+      // 「项目改名了」的**来源刷新规则**（2026-09-19 修审计 F17 的第四种情况）：
+      //   id 对得上、名字跟网页上的不一样 → **本地照旧用她文件夹已经在用的那个名字**（路径不许churn：
+      //   冻结规范一条"项目视图那一份路径要沿用、不许改名"），但**要如实报出来**，
+      //   不能让"网页改名了、本地还是老名字"这件事谁也不说（审计：未识别/不一致要显示原因）。
       const webProjectName = names.get(projectId) || '';
       if (webProjectName && projectName && webProjectName !== projectName) {
         row.project_renamed = { project_id: projectId, local_name: projectName, web_name: webProjectName };
@@ -9119,7 +9352,7 @@ async function placeConversationsIntoProjects({
   return summary;
 }
 
-
+// 「这条对话有家吗」——给调用方判断"要不要算它一条"（**只认账本里的归属**，跟 3.0.79 一致）
 function hasProjectHome(entry) {
   const membership = membershipOf(entry);
   if (membership.id || membership.name) return true;
@@ -9129,8 +9362,8 @@ function hasProjectHome(entry) {
 module.exports = {
   PROJECT_ROOT,
   projectLayers,
-  
-
+  /* ⚠️ 2026-09-30（§V5）：老名字 `LAYERS` **保留成取值器** —— 原来是常量数组，
+     现在层目录名跟着"她排的顺序"走，所以每次读都现算一份（谁按老名字读都拿得到当前那份）。 */
   get LAYERS() { return projectLayers(); },
   projectIdsInRaw,
   projectNameIndex,
@@ -9180,8 +9413,8 @@ function createConversationPublisher({ io, adapter = null, projection, contentSt
   if (typeof contentState?.stateForCurrentPlatform !== 'function') throw new TypeError('conversation publisher requires content state service');
 
   async function publish({ indexed = {}, platformConversation, includeHuman = true, contentStateValue = null } = {}) {
-    
-    
+    // 老格式（2.9.85）能转成标准对话就转，转不动才报错——不让"格式"把整条保存链掐断。
+    // 转换是安全的：转出来的仍是标准对话；转不出来照样抛原来的错，不会把垃圾写进库。
     try {
       assertStandardConversation(platformConversation);
     } catch (error) {
@@ -9207,20 +9440,20 @@ function createConversationPublisher({ io, adapter = null, projection, contentSt
       contributions,
       revision,
     }).state;
-    
-
-
-
+    /* ⚠️ 2026-09-29（她定的，施工单第 7 批）：**设置里关掉的层，连"算"都不算。**
+       判据只有一处（`library-structure.normalizeSaveLayers`），这里照同一份判据决定"这一步要不要做"。
+       · `raw`（平台原始）永远是必存的 → JSON 关了**不等于内容丢了**，提取端按"有哪层用哪层"再派生；
+       · PDF 是从**内存里那份 Markdown** 渲的，所以开了 PDF 就必须算 Markdown（哪怕 Markdown 层关着）。 */
     const layers = normalizeSaveLayers(projection.context?.save_layers);
     const wantMarkdown = layers.markdown || layers.pdf;
     const markdown = wantMarkdown ? renderStandardMarkdown(platformConversation, { includeHuman, includeMachineMarkers:false }) : '';
     const json = layers.json ? serializeStandardConversation(platformConversation) : null;
     const sidecar = `${JSON.stringify(state, null, 2)}\n`;
-    
-
-
-
-
+    /* ⚠️ 2026-10-01（她定的）：「**你保存……它是真的可以生产这一份**」—— Word 这一层现在真产了。
+       生产者就是**提取时用的那一处**（`extraction/word-docx` 的 `createWordDocx`）——
+       两处共用同一个实现，所以"库里那份"与"提取拿出去那份"是同一个东西（不会各写一套）。
+       ⚠️ 它**不依赖浏览器**（纯 JS 拼 docx + zip），所以 Node 里、测试里都一样能产出来；
+         失败也**不许把正文保存掐断**：产不出来就如实记一句、这一层这次不落（下一趟再试）。 */
     let word = null;
     let word_error = null;
     if (layers.word) {
@@ -9234,21 +9467,21 @@ function createConversationPublisher({ io, adapter = null, projection, contentSt
         if (typeof console?.warn === 'function') console.warn('[AI 对话流转] Word 那一层这次没产出来（正文照常保存）：', platformConversation.title || '', word_error);
       }
     }
-    
-    
+    // PDF = 可重建阅读视图：**判据只有一处**（render-pdf-view 的 pdfRenderDecision），
+    // 渲一次永远不抛；**渲不出来绝不许静默** —— 2026-09-16 真机就是被旧的静默 catch 坑掉的。
     let pdf = null;
     let pdf_rendered = false;
     let pdf_error = null;
-    
-    
-    
-    
+    // 「这份 PDF 是从哪一版正文渲的」出生证（2026-09-19，审计 F11）：
+    //   记下**内容哈希 + 范围 + 渲染器版本** —— 以后"要不要重建"就不再只看渲染器指纹了。
+    //   ⚠️ 落盘在 `projection.commit` **之后**（PDF 真写下去了才记）；记不上**不许反过来影响正文保存**
+    //     （它只是线索，没有它照样能靠"PDF 比 Markdown 新"重建）。
     let pendingBinding = null;
     const pdfPath = projection.context?.finalPaths?.pdf || '';
-    
-
-
-
+    /* ⚠️ 2026-09-29（她定的，施工单第 7 批）：**设置里没开 PDF 就一个字节都别渲。**
+       为什么值得单独写一段：渲 PDF 是这条链上**最贵**的一步（她库里有 1.3MB 的 Markdown → 878 页），
+       以前不管设置怎样都会先渲出来、只是在提交时被丢掉 —— 那是白烧几分钟 CPU。
+       关了就是她**主动不要**，所以**连"没渲出来"那笔记录都不写**（否则每次保存都留一条假告警）。 */
     const pdfDecision = layers.pdf
       ? pdfRenderDecision({ pdfRenderer, pdfPath: projection.context?.finalPaths?.pdf, markdownBytes: markdown.length })
       : { render: false, reason: 'layer-disabled' };
@@ -9268,16 +9501,16 @@ function createConversationPublisher({ io, adapter = null, projection, contentSt
       }
       else {
         pdf_error = String(outcome.error?.message || outcome.error);
-        
+        // ① 往她库里留一笔可查的记录（我直接读就能知道原因，不用再猜）
         try { await recordPdfFailure({ io, conversationUid, title: platformConversation.title || '', message: pdf_error }); }
         catch {  }
-        
+        // ② 控制台那份保留（她开着 DevTools 时能看见）
         if (typeof console?.warn === 'function') console.warn('[AI 对话流转] PDF 视图没做出来（正文已保存，PDF 可重建）：', platformConversation.title || '', pdf_error);
       }
     } else if (pdfDecision.reason !== 'layer-disabled') {
-      
-      
-      
+      // ⚠️ **"根本没渲"这件事也必须留痕**（2026-09-18 审计）：以前那笔记录写在 `if(pdfDecision.render)` 里面，
+      //   于是 `no-renderer` / `markdown-too-large` 这两种情况**一个字节的痕迹都不留** ——
+      //   真机上表现就是"保存了正文、一个 PDF 都没写、页面上什么都不说"，正是 3.0.84 专门修过的那个缺陷形状。
       pdf_error = pdfDecision.reason === 'markdown-too-large'
         ? `这条对话的 Markdown 有 ${Math.round(markdown.length / 1024)}KB，太大，保存时不自动渲染 PDF（要那一份的话，提取时勾上 PDF，那儿会当场渲一份）。`
         : `没有渲染 PDF：${pdfDecision.reason}`;
@@ -9286,8 +9519,8 @@ function createConversationPublisher({ io, adapter = null, projection, contentSt
       if (typeof console?.warn === 'function') console.warn('[AI 对话流转] PDF 视图没做（正文照常保存）：', platformConversation.title || '', pdfDecision.reason);
     }
     const committed = await projection.commit({ json, markdown, sidecar, pdf, word });
-    
-    
+    // PDF 真写下去了 → 才记出生证（顺序反过来的话，中途失败会留下一份"说有的 PDF"的假记号，
+    //   下次检查会因为文件不在而重建 —— 不至于出错，但没必要留这种脏记号）。
     let pdf_binding = null;
     if (pdf_rendered && pendingBinding) {
       try {
@@ -9308,7 +9541,7 @@ function createConversationPublisher({ io, adapter = null, projection, contentSt
       pdf_error,
       pdf_decision: pdfDecision.reason,
       pdf_binding,
-      
+      // Word 那一层这一趟产没产出来（她的设置里开着才有意义；产不出来如实带出去，不假装成功）
       word_rendered: Boolean(word),
       word_error,
     };
@@ -9367,29 +9600,29 @@ module.exports = { buildAttachmentFinderRows };
 
 'use strict';
 
+/* ══ 「本地对话」按**项目**分组（冻结《管理_本地对话_UI冻结》§4）══════════════════════
+   她 2026-09-29 冻的那一屏：
+       选择 来源 → 项目 以后：**先显示项目列表，不直接把所有项目 Conversation 混在一起。**
+           AI 对话流转              12 条对话  ›
+           视频制作                   6 条对话  ›
+       点具体项目：‹ 全部项目 → 项目里的 Conversation……
+   （§11 的 P0 清单里，这一条叫「项目档行为一致」。）
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+   ⚠️ **归属判据只有一处**：`projectNameOfEntry`（`sync/path-plan` 转发到
+      `conversation/project-placement.js` 的 `membershipOf` —— 那是唯一一处定义）。
+      这里**不许**照导出/提取那一页那串 `project_name || project_title || project_id || gizmo_id`
+      再猜一份：那是**远端目录**的形状，本地账本里认的是 `project_memberships`。
+   ⚠️ **状态判据也不在这里**："这条对话现在算当前/归档/回收"只有外壳那一处
+      （`conversationViewState`）—— 所以那个判据**必须由调用方交进来**（`stateOf`）。
+      不交就当场报错，免得有人在纯函数里"顺手"再写一份状态规则。
+      为什么条数要分状态：列表上面那根状态轴（当前/归档/回收）一换，
+      这一行念的数字就得跟着换 —— 否则会出现"行上写着 12 条，进去只有 6 条"。 */
 
 const { projectNameOfEntry } = require('../sync/path-plan');
 
 const PROJECT_STATE_KEYS = Object.freeze(['current', 'archive', 'recycle']);
 
-
+/* @returns [{ name, ids, byState:{current,archive,recycle} }]，按名字排（跟导出/提取那一格同一套 localeCompare） */
 function projectGroupsOf(entries = [], { stateOf } = {}) {
   if (typeof stateOf !== 'function') {
     throw new Error('projectGroupsOf: 必须传 stateOf（"这条对话算当前/归档/回收"的判据只有外壳那一处，别在这里再写一份）');
@@ -9397,7 +9630,7 @@ function projectGroupsOf(entries = [], { stateOf } = {}) {
   const byName = new Map();
   for (const entry of Array.isArray(entries) ? entries : []) {
     const name = projectNameOfEntry(entry);
-    if (!name) continue;                       
+    if (!name) continue;                       // 没有项目归属的 = 自命名那一路，不进项目档
     const raw = stateOf(entry);
     const state = PROJECT_STATE_KEYS.includes(raw) ? raw : 'current';
     if (!byName.has(name)) {
@@ -9410,7 +9643,7 @@ function projectGroupsOf(entries = [], { stateOf } = {}) {
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
 }
 
-
+// 这一档（当前/归档/回收）下这个项目有几条 —— 交给渲染层当"N 条对话"念。
 function projectCountInState(group, state) {
   const bucket = group?.byState || {};
   return PROJECT_STATE_KEYS.includes(state) ? Number(bucket[state] || 0) : Number(bucket.current || 0);
@@ -11385,16 +11618,16 @@ function createSelectionStore({ identityOf = (value) => value } = {}) {
   });
 }
 
-
-
-
-
-
-
-
-
-
-
+// ── 「拖选（刷选）」的区间计算 —— 纯函数（2026-09-19 修审计 F24，P2）──────────────────────
+// 审计的现场（B01）：老做法是"**经过就设成此次选中／取消状态**"——
+//   从第 0 行拖到第 3 行，再往回退到第 1 行 → 0、1、2、3 **全都还选着**（往后退不撤销）。
+// 正确语义（也是她用手拖的时候心里想的）：
+//   · 手势开始时**记下手势前的集合**（base）；
+//   · 光标在哪，区间就是"起点那一行 ↔ 当前这一行"；
+//   · **区间内**的行 → 设成这次手势的目标状态（`on`）；
+//   · **区间外**的行 → **恢复成手势前的状态**（不是一律取消 —— 原本就选着的要还原）。
+// 从已选的行起手 = `on:false`（擦除），同一套算法。
+// 算不出区间（起点或当前行不在可见顺序里）→ 返回 null，**一个都不许动**（宁可不动，也不许乱动）。
 function brushRangePlan({ order = [], anchorId = '', targetId = '', on = true, base = [] } = {}) {
   const ids = (order || []).map((value) => String(value || '')).filter(Boolean);
   const anchor = String(anchorId || '');
@@ -11436,6 +11669,10 @@ const { ENGINEERING_ROOT } = require('../storage/meta-paths');
 
 const FOREIGN_HISTORY_ROOT=`${ENGINEERING_ROOT}/提取历史/提取入口收纳`;
 
+// 提取历史（含"快捷入口收纳"）放**库里的杂物抽屉**，不放库根 —— 冻结《00_目录总规范_3.0》§一：
+//   `90_工程文件/` = 杂物收纳（**平时不显示**）：账本 + 内部状态 + **提取历史** + 日志。
+//   以前这里是库根的 `提取历史/`：她库里会冒出一个一直可见的顶层文件夹，
+//   跟升级时搬进 `90_工程文件/提取历史` 的老历史分成两摊（2026-09-18 审计）。
 function topName(value){return String(value||'').replace(/\\/g,'/').split('/').filter(Boolean)[0]||'';}
 function archiveStamp(now){return now().toISOString().replace(/[:.]/g,'-');}
 
@@ -11543,8 +11780,8 @@ function needsStructureManifest(entries = [], options = {}) {
   if (options.record_structure === true) return true;
   return entries.some(entryNeedsManifest);
 }
-
-
+// 包里那个文件叫什么：优先用算好的"包内路径"（2026-09-18：一条对话一个文件夹，不带库内编号）；
+//   老调用点没有 `package_path` 时退回 `name`（行为与以前一致）。
 function packagePathOf(entry) { return normalizePath(entry?.package_path || entry?.name || ''); }
 function manifestObject({ entries, batchIndex, batchCount, options, createdAt }) {
   return {
@@ -11572,7 +11809,7 @@ function manifestObject({ entries, batchIndex, batchCount, options, createdAt })
 function planOrdinary(entries = [], options = {}, now = () => new Date()) {
   const manifestNeeded = needsStructureManifest(entries, options);
   const maxFiles = Math.max(1, Number(options.batch_size) || 50);
-  /* 2026-10-08：每批上限就是"点数的额度"，json 也占一个名额（不再单独预留） */
+  /* 2026-10-08：每批上限就是“点数的额度”，json 也占一个名额（不再单独预留） */
   if (entries.length && maxFiles < 1) {
     const error = new Error('需要目录清单时，每批最多文件数至少为 2');
     error.code = 'batch_size_too_small_for_manifest';
@@ -12010,6 +12247,7 @@ function bindSourceIdentity(index, uid, identityInput) {
     entry.source_identity = identity;
   } else if (previous.source_key !== identity.source_key) {
     
+    // Prefer a more specific scope as the primary identity, but never discard the old alias.
     if (scopeCompatible(previous, identity) && identitySpecificity(identity) > identitySpecificity(previous)) {
       addAlias(entry, previous);
       entry.source_identity = identity;
@@ -12347,7 +12585,7 @@ async function migrateIdentityIndexOnIo({
     stageStop('planned', stopAfterStage);
   }
 
-  
+  // If the main index is already v2, a prior run reached the durable index write. Resume auxiliary key migration only.
   if (index.schema_version !== IDENTITY_INDEX_SCHEMA_VERSION) {
     const stagedIndex = buildV2Index(index, journal.mappings);
     stagedIndex.updated_at = now();
@@ -12425,7 +12663,7 @@ module.exports = {
 'use strict';
 
 const { META_ROOT } = require('../storage/meta-paths');
-
+// ⚠️ 2026-09-30（§V5）：层 ↔ 目录名只问这一处（纯模块，不成环）
 const layerNumbering = require('./layer-numbering');
 
 const { safeAttachmentFileName } = require('../assets/attachment-store');
@@ -12434,18 +12672,18 @@ const { isAttachmentViewDetached } = require('../assets/attachment-detach');
 
 const ATTACHMENT_VIEW_SCHEMA_VERSION = '1.0';
 const ATTACHMENT_MATERIALIZER_PATH = `${META_ROOT}/materialize-attachments.ps1`;
-
-
+// 取货小纸条：一次性取货清空货架时，命令往这里记一笔"哪个文件夹被取空了"；
+// 补货只认它（没纸条就立刻返回，不做全库体检）。
 const TAKEN_RECORD_PATH = `${META_ROOT}/shelf-taken.jsonl`;
-
+// 命令版本标记：换了新版命令后只做**一次**全库统一，之后不再重复扫。
 const ATTACHMENT_CMD_VERSION_PATH = `${META_ROOT}/shelf-command-version.json`;
 const INDEX_PATH = `${META_ROOT}/index.json`;
-
-
+// 目录总规范（用户 2026-09-01 冻结）§二：对话附件文件夹内部排序
+//   00 附件清单.json → 01 取回全部附件.cmd → 02+ 名字.真实后缀.YL
 const ATTACHMENT_INDEX_FILE = '00 附件清单.json';
 const ATTACHMENT_CMD_FILE = '01 取回全部附件.cmd';
 const ATTACHMENT_PLACEHOLDER_SUFFIX = '.YL';
-
+// 旧实现用的名字（读旧库时要认，写新库时不再用）
 const LEGACY_INDEX_FILE = '00_附件索引.json';
 const LEGACY_PLACEHOLDER_SUFFIX = '.aicf-ref';
 
@@ -12531,19 +12769,19 @@ async function readJsonOptional(io, path) {
   }
 }
 
-
-
-
-
-
-
-
+// 这个对话的**分类视图**在哪（顶层那份：`04_附件/<分类>/<对话>`）。
+// 账本里正常记着 `attachment_view_path`；**万一没记**（老库/半途导入的数据），就从它自己的内容层路径推：
+//   01_JSON/未归类/封面标题策划__e1a997.json  →  04_附件/未归类/封面标题策划__e1a997
+// 这不是"猜"：目录规范就是"格式层在外、分类在内"，四个内容层同分类同名字，
+// 把最前面的 `00_原始|01_JSON|02_Markdown|03_PDF` 换成 `04_附件`、去掉后缀就是它。
+// 真机证据（2026-09-16）：`《封面标题策划》` 有活跃附件关系、账本却没这个字段 →
+//   刷新视图时被 `missing_view_path` 跳过 → 她那个对话永远没有货架（这是当时唯一一个）。
 function viewPathFromContentPath(contentPath) {
   const value = normalizePath(contentPath);
   if (!value) return '';
   const parts = value.split('/');
-  
-  
+  // ⚠️ 2026-09-30（她定的 §V5）：认层**只看名字那半截**（她改了号也认得出）；
+  //   附件那一层的目录名也从纯模块取（默认还是 04_附件）。
   const here = layerNumbering.layerFromPath(value);
   if (!here || !['raw', 'json', 'markdown', 'pdf', 'word'].includes(here.layer)) return '';
   const rest = parts.slice(1).join('/').replace(/\.[A-Za-z0-9]+$/, '');
@@ -12560,23 +12798,23 @@ function viewPathFromEntry(entry) {
   return '';
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 项目视图的第 5 层（用户 2026-09-15 拍板）：
+//   **对话是单位**——一个对话 4 个内容层 + 1 个附件视图；附件视图**跟着对话文件的位置走**。
+//   项目成员的项目副本在 `10_项目/<项目名>/00_原始|01_JSON|02_Markdown|03_PDF/…`，
+//   所以附件视图就该在 `10_项目/<项目名>/04_附件/<对话>__<id>/`（项目视图自己的 04_附件 这一层）。
+//   顶层那份按分类的（04_附件/<分类>/<对话>/）照旧保留 —— **两边都放**，
+//   因为放的只是名字牌预览，本体只有一份在 20_文件库。
+//
+// ⚠️⚠️ 「<项目名>」**只认账本里的项目归属**（`project_views[].path` / `project_memberships[].name`）。
+//   **绝不许拿分类路径里的文件夹名当项目名**——这是 2026-09-15 深夜真机上的血债：
+//   她的分类规则（`classification-rules.json`）里写着 `DHDC → 项目/对话导出插件`、
+//   `SPZZ → 项目/视频制作本体生产`、`XSXZ → 项目/小说下载` —— 这些是**她自己起的分类标签**，
+//   而网页上**真实的项目**只有 8 个（`新版本短视频制作/读书讨论/规划小说一/小说三/视频文案制作/
+//   视频制作/AI流转插件/ChatGPT插件教程演示`，账本里的平台快照可以作证）。
+//   3.0.78 照着分类路径推，于是凭空造出 `10_项目/对话导出插件/`、`10_项目/视频制作本体生产/`、
+//   `10_项目/小说下载/` 三个**里面除了货架什么都没有**的假项目文件夹（2026-09-15T14:12Z 建的）。
+//   同一批还漏掉了真项目里 30 个货架（`小说三`、`AI流转插件` 这些真有项目的文件夹里一个 04_附件 都没有）。
+//   一句话：**项目名只能从账本的项目归属来；拿不到就干脆不铺**（宁缺勿错）。
 function projectShelfPathFromProjectView(value) {
   const path = normalizePath(value);
   if (!path) return '';
@@ -12589,7 +12827,7 @@ function projectShelfPathFromProjectView(value) {
   return normalizePath(`10_项目/${projectName}/${layerNumbering.currentDirs().attachments}/${stem}`);
 }
 
-
+// 这个对话自己的"文件名主干"（拿不到就退回它的附件视图目录名）—— 项目归属只给了名字时要用
 function stemForEntry(entry) {
   for (const key of ['json_path', 'raw_path', 'markdown_path', 'pdf_path', 'word_path']) {
     const value = normalizePath(entry?.[key]);
@@ -12601,10 +12839,10 @@ function stemForEntry(entry) {
   return view ? String(view.split('/').pop() || '') : '';
 }
 
-
-
-
-
+// 一个对话**在所有项目下**的货架位置，带来源标签（来源用来讲清"这个位置凭什么推出来"）：
+//   project-view —— 账本记着项目视图文件在哪（**最权威**：对话的项目副本就在那儿）
+//   membership   —— 账本只记了"属于哪个项目"（名字），拿对话自己的文件名拼出来
+//   两条都拿不到 → 空数组（**不铺**，不许照着分类标签编项目名）
 function projectViewLocationsForEntry(entry) {
   const out = [];
   const stem = stemForEntry(entry);
@@ -12624,17 +12862,17 @@ function projectViewLocationsForEntry(entry) {
   return out.filter((item) => (seen.has(item.path) ? false : (seen.add(item.path), true)));
 }
 
-
+// 一个对话的**所有**项目货架位置（去重后的路径）
 function projectViewPathsForEntry(entry) {
   return projectViewLocationsForEntry(entry).map((item) => item.path);
 }
 
-
+// 单个项目货架路径（保留老签名：给"第一个/唯一那个"；多项目的走 projectViewPathsForEntry）
 function projectViewPathForEntry(entry) {
   return projectViewPathsForEntry(entry)[0] || '';
 }
 
-
+// 一个对话的**所有**附件视图位置（顶层分类那份 + 各项目的第 5 层，去重）
 function attachmentViewPathsForEntry(entry) {
   const paths = [viewPathFromEntry(entry), ...projectViewPathsForEntry(entry)].filter(Boolean);
   return [...new Set(paths)];
@@ -12657,19 +12895,19 @@ async function ensureAttachmentMaterializerHelper({io}={}){
   return {path:ATTACHMENT_MATERIALIZER_PATH,bytes_written:bytes.byteLength};
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ── 清掉"放错地方的项目货架"（2026-09-15 深夜加）────────────────────────────
+// 背景：3.0.78 把**分类标签**当项目名，在她真库上造出 62 个谁也不要的货架目录
+//   （`10_项目/对话导出插件/04_附件/…`、`10_项目/视频制作本体生产/04_附件/…`、
+//     还有 `10_项目/视频制作/04_附件/` 里 43 个"对话其实不属于这个项目"的货架）。
+//   留着它们的害处不是"多几个文件夹"：**补货认不出来**——`restockAttachmentViews` 是靠
+//   "这个目录属于哪个对话"来回填的，推不出来的目录一旦被她取空，就再也不会补货，成了半坏状态。
+//
+// 所以这里清一遍。**只在两个条件下**才删（宁缺勿错）：
+//   ① 这个货架目录按现在的规矩**谁也推不出来**（`projectViewPathsForEntry` 全集里没有它）；
+//   ② 目录里**只有生成物**（清单 / 取货命令 / 名字牌 / 备份），
+//      **只要有一个别的文件就跳过** —— 那是她取货后还没剪走的真附件，一个都不能碰。
+// 删完顺手收空壳：项目文件夹里如果只剩（已空的）`04_附件`、连一个内容层都没有，
+//   说明这个"项目"本来就不是项目（是我编的），整个文件夹一起收掉。
 const SHELF_GENERATED_FILE = /(^00 附件清单\.json$)|(^01 取回全部附件\.cmd$)|(\.YL$)|(\.bak$)|(\.tmp$)/;
 
 /* ⚠️ 2026-10-07（用户准绳：事实源只能有一个）：
@@ -12692,7 +12930,7 @@ function isProjectEntry(entry) {
 
 async function pruneStaleProjectShelves({ io, index, dryRun = false } = {}) {
   const empty = { supported: false, removed: [], removed_files: 0, skipped: [], removed_project_folders: [] };
-  if (typeof io?.listPaths !== 'function') return empty;   
+  if (typeof io?.listPaths !== 'function') return empty;   // 列不了目录就不动（宁可不动）
   if (typeof io?.remove !== 'function') return empty;
 
   let paths = [];
@@ -12709,7 +12947,7 @@ async function pruneStaleProjectShelves({ io, index, dryRun = false } = {}) {
     if (canonical) wanted.add(canonical);
   }
 
-  
+  // 货架目录 = `10_项目/<项目名>/04_附件/<对话>`（文件都在它下面）
   const filesByDir = new Map();
   for (const path of all) {
     const match = new RegExp(`^(10_项目/[^/]+/${layerNumbering.currentDirs().attachments}/[^/]+)/(.+)$`).exec(path);
@@ -12740,14 +12978,14 @@ async function pruneStaleProjectShelves({ io, index, dryRun = false } = {}) {
     emptiedProjects.add(dir.split('/')[1]);
   }
 
-  
+  // 收空壳：这个项目文件夹里除了 04_附件 什么都没有 → 连同 04_附件 一起收掉
   const removedProjectFolders = [];
   for (const name of emptiedProjects) {
     const prefix = `10_项目/${name}/`;
     const inside = all.filter((path) => path.startsWith(prefix));
     const layers = inside.filter((path) => !path.startsWith(`${prefix}${layerNumbering.currentDirs().attachments}/`));
-    if (layers.length) continue;                       
-    if (wanted.size && [...wanted].some((dir) => dir.startsWith(prefix))) continue;   
+    if (layers.length) continue;                       // 有内容层 → 是真项目，只清货架
+    if (wanted.size && [...wanted].some((dir) => dir.startsWith(prefix))) continue;   // 还有该有的货架 → 留着
     if (!dryRun) {
       try { await io.remove(`${prefix}${layerNumbering.currentDirs().attachments}`, { recursive: true }); } catch {  }
       try { await io.remove(`10_项目/${name}`, { recursive: true }); } catch {  }
@@ -12758,13 +12996,13 @@ async function pruneStaleProjectShelves({ io, index, dryRun = false } = {}) {
   return { supported: true, removed, removed_files: removedFiles, skipped, removed_project_folders: removedProjectFolders };
 }
 
-
-
-
-
-
-
-
+// 全库路径索引：真机 9000+ 条路径。
+// 为什么要专门建这个（2026-09-15 真机教训 + 合成库实测）：
+//   以前每个对话都把全库路径**重新展开、重新规范化、再逐条比对**一遍，
+//   282 个对话 × 两个视图 × 9000 条路径 = 500 万次比较，光这一步就 4 秒（真机还要叠加真实磁盘写）。
+//   现在：全库只扫一次 → 建两个结构，之后每个目录只查自己那点东西。
+//     all        —— 全库路径集合（判断"这个文件在不在"）
+//     platesByDir—— "哪个目录里还有名字牌"（清理旧名字牌时**只扫这个目录**）
 function buildAttachmentPathIndex(paths) {
   const all = new Set();
   const platesByDir = new Map();
@@ -12805,14 +13043,14 @@ async function refreshAttachmentView({ io, conversationUid, registry, index = nu
     conversationId:conversationId || entry?.conversation_id || entry?.source_identity?.native_conversation_id || null,
     title:title || entry?.title || '',
   });
-  
-  
+  // 全库目录扫描很贵（真机 9000+ 条路径）：批量刷新时由调用方扫一次、建成索引传进来，
+  // 否则每个对话/每个视图都扫一遍 = O(N²)（真机 2026-09-15 实测：光这一步 4 秒）。
   const pathIndex = await attachmentPathIndexFrom({ io, existingPaths });
   const wanted = rendered.refs.map((ref) => `${directory}/${ref.file_name}`);
   const stalePlates = (pathIndex.platesByDir.get(directory) || []).filter((path) => !wanted.includes(path));
   const legacyIndexes = [`${directory}/${LEGACY_INDEX_FILE}`, `${directory}/00_取回全部附件.cmd`].filter((path) => pathIndex.all.has(path));
-  
-  
+  // 「已经是对的就不动」：她真机上 282 个分类视图早就齐全，缺的只有项目视图第 5 层（0/64）。
+  // 全部重写 = 8000+ 次真实文件写入（几十秒），还会把她取空的货架重新摆上；只补缺的才对。
   if (skipComplete) {
     const complete = [...wanted, `${directory}/${ATTACHMENT_INDEX_FILE}`, `${directory}/${ATTACHMENT_CMD_FILE}`].every((path) => pathIndex.all.has(path));
     if (complete && !stalePlates.length && !legacyIndexes.length) {
@@ -12822,29 +13060,29 @@ async function refreshAttachmentView({ io, conversationUid, registry, index = nu
   const canRemove = typeof io.remove === 'function';
   if (canRemove) for (const path of stalePlates) await io.remove(path);
   for (const ref of rendered.refs) await io.write(`${directory}/${ref.file_name}`, encodeJson(ref.value));
-  
+  // 规范（目录总规范 §二）：00 附件清单.json → 01 取回全部附件.cmd → 02+ 名字.后缀.YL
   await io.write(`${directory}/${ATTACHMENT_INDEX_FILE}`, encodeJson(rendered.indexJson));
   await io.write(`${directory}/${ATTACHMENT_CMD_FILE}`, encodeText(rendered.cmdText));
-  
+  // 旧名字一并清掉，免得一个文件夹里两套清单并存
   if (canRemove) for (const path of legacyIndexes) await io.remove(path);
   if (!skipMaterializerHelper) await ensureAttachmentMaterializerHelper({io});
   return { refreshed:true, conversation_uid:uid, directory, ...rendered };
 }
 
-
-
-
-
+// skipComplete：**只给"重建全部附件货架"那个按钮用**（默认关）。
+//   开了它：名字牌/清单/命令都已在位、也没有旧残留的货架就**不动**（她真机上 246 个分类视图就是这种）。
+//   为什么默认关：全量资产对账下完文件后走的也是这个函数，那时候**必须整份重写**
+//   （内容可能变了但名字没变），省这点写盘不值得冒"货架内容过期"的险。
 async function refreshAttachmentViewsForRelations({ io, index = null, registry, skipComplete = false } = {}) {
   const resolvedIndex = index || await readJsonOptional(io, INDEX_PATH) || { conversations:{} };
   const uidSet = new Set(Object.values(registry?.relations || {})
     .filter((relation) => relation?.state === 'active' && relation?.conversation_uid)
     .map((relation) => String(relation.conversation_uid)));
-  
-  
+  // ⚠️ 这里以前把 existingPaths 声明在 if 块里、块外又用它 → 只要有一个活跃关系就 ReferenceError，
+  // 真机上「重建全部附件货架」一点就废（项目视图第 5 层因此永远建不起来）。REBUILD-001 钉住这条。
   const pathIndex = await attachmentPathIndexFrom({ io });
-  
-  
+  // 关系按对话分组**只做一次**：renderAttachmentView / buildMaterializationPlan 每调用一次就要挑一遍，
+  // 不分组的话就是"视图数 × 关系数"（564 × 3666 ≈ 200 万次比对，实测 1.4 秒里的大头）。
   const relationsByUid = new Map();
   for (const relation of Object.values(registry?.relations || {})) {
     if (relation?.state !== 'active' || !relation?.conversation_uid) continue;
@@ -12858,10 +13096,10 @@ async function refreshAttachmentViewsForRelations({ io, index = null, registry, 
     const hasExistingView = pathIndex.all.has(`${directory}/${ATTACHMENT_INDEX_FILE}`)
       || pathIndex.all.has(`${directory}/${LEGACY_INDEX_FILE}`)
       || (pathIndex.platesByDir.get(directory) || []).length > 0;
-    
-    
-    
-    
+    // ⚠️ 2026-09-16 补（她亲口定的规矩："这个项目的这个视图里面，有多少个对话就有多少个文件夹"）：
+    //   光靠"有活跃附件关系"和"已经有货架"这两条，会漏掉一种对话 ——
+    //   **属于某个项目、但一个附件都没有、而且还没货架**的那种（新库里很常见）。
+    //   它漏了，项目视图里就少一个文件夹，数字就对不上。所以再补一条判据：**账本说它属于某个项目**。
     const isProjectMember = isProjectEntry(entry);
     if (hasExistingView || isProjectMember) uidSet.add(String(uid));
   }
@@ -12874,7 +13112,7 @@ async function refreshAttachmentViewsForRelations({ io, index = null, registry, 
   for (const uid of uids) {
     const entry = resolvedIndex?.conversations?.[uid];
     if (!entry || !viewPathFromEntry(entry)) { skipped.push({conversation_uid:uid, reason:'missing_view_path'}); continue; }
-    
+    // 一个对话可能有**两个**视图位置（顶层按分类 + 项目视图第 5 层）→ 都要写
     const multi = await refreshAllAttachmentViewsForEntry({io, index:resolvedIndex, registry, conversationUid:uid, existingPaths:pathIndex, skipComplete, relationsByUid});
     refreshedViews += multi.refreshed.length;
     unchangedViews += multi.unchanged.length;
@@ -12882,8 +13120,8 @@ async function refreshAttachmentViewsForRelations({ io, index = null, registry, 
     else if (multi.unchanged.length) unchanged.push(uid);
     else skipped.push({conversation_uid:uid,reason:multi.skipped?.[0]?.reason || 'not_refreshed'});
   }
-  
-  
+  // 报数按**视图**算最诚实：一个对话有两个视图（分类那份 + 项目视图），
+  // "补了 3 个、另外 3 个本来就是对的"比"3 个对话里有 3 个有活干"清楚得多。
   return {
     refreshed, unchanged, skipped,
     refreshed_count: refreshed.length,
@@ -12895,53 +13133,53 @@ async function refreshAttachmentViewsForRelations({ io, index = null, registry, 
   };
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 「补货」——用户 2026-09-15 拍板的语义：
+//   04_附件 是**货架**：平时摆着 名字牌(.YL) + 取货命令；点一次命令 = 一次性取货，
+//   真文件到手后货架被清空（名字牌 + 清单都没了），她 Ctrl+A 全选剪走。
+//   于是**下次回来必须能自动补货**，否则那个文件夹就永远是空的。
+//
+// 工作方式（2026-09-15 改，用户反馈"我一个都没动，为什么转这么久"）：
+//   · 默认**只认纸条**：一次性取货时命令会往 shelf-taken.jsonl 记一笔，
+//     这里只补纸条上写的那些文件夹 —— 没纸条就立刻返回，不做全库体检。
+//   · ⛔ 3.0.99 删掉了原来那条 `forceScan` 分支（"版本升级后一次性统一刷新取货命令"）：
+//     它在 src 里**一个调用点都没有**，留下来的还有 `scanned` / `stale_commands` 两个没人读的字段。
+//     判据：**没人调、没人读，就是垃圾** —— 留着只会让下一个接手的人以为"这条路上还有事会发生"。
+// 判据：账本里这个对话**还有有效的附件关系**（所以本该有货架），
+//       但文件夹里**连清单都没有** → 就是"被取空了"，补。
 async function restockAttachmentViews({ io, index = null, registry, takenViewDirs = null, takenReceipts = null } = {}) {
   const resolvedIndex = index || await readJsonOptional(io, INDEX_PATH) || { conversations:{} };
   const activeUids = new Set(Object.values(registry?.relations || {})
     .filter((relation) => relation?.state === 'active' && relation?.conversation_uid)
     .map((relation) => String(relation.conversation_uid)));
-  
+  // 纸条上的目录 → 对话（按账本里的 attachment_view_path 反查）
   const uidByDirectory = new Map();
   for (const uid of activeUids) {
     for (const directory of attachmentViewPathsForEntry(resolvedIndex?.conversations?.[uid])) uidByDirectory.set(directory, uid);
   }
   const starving = [];
   const unknownDirs = [];
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  const readyDirs = [];   
-  const deferred = [];    
-  const cancelledDirs = []; 
+  // 2026-09-16（她定的补货铁律）：
+  //   ·「被剪切走之后才去补货……文件夹空空如也的时候才去补货」
+  //   ·「他没有补之前，这个回执是不能被取消的」
+  //   于是回执驱动的这一批改成：**先找出这条对话的全部交付区，逐个问"空不空"，过关的才补**。
+  //   为什么是"全部交付区"而不是"回执上那一个"：一条对话的附件要出现在**两个**地方
+  //   （自己命名的分类那份 + 项目视图第 5 层那份），既有的规矩是"两边都要写"——
+  //   只写回执那一个会把这份规矩破坏掉（第一版就是这么红的）。
+  //   为什么不是"按对话直接补"：别的交付区里可能还摆着她没剪走的真文件，
+  //   按对话补会**顺手重写那一个**，把名字牌又摆回她的真文件旁边。
+  const readyDirs = [];   // 过关、要写
+  const deferred = [];    // 回执还挂着但还不能补（还没剪走 / 查不出来）→ 回执要留着
+  const cancelledDirs = []; // 取货其实没走完（货架还完整）→ 这张空账凭证要撤销（施工单 §4）
   let scannedPaths = null;
-  
-  
+  // 回执来源：新调用方交 `takenReceipts`（带 phase 的记录，见 restock-decision.collapseTakeReceipts）；
+  // 老调用方/老测试交 `takenViewDirs`（一串目录）——按"取货已完成"解释，行为与以前**逐字节相同**。
   const { decideRestock, deliveryAreaEntryCount, TAKE_PHASE_WAITING_RESTOCK } = require('./restock-decision');
   const receipts = Array.isArray(takenReceipts) && takenReceipts.length
     ? takenReceipts.map((r) => ({ directory: normalizePath(r?.view_rel || r?.view_dir || ''), phase: r?.phase || TAKE_PHASE_WAITING_RESTOCK }))
     : (Array.isArray(takenViewDirs) ? takenViewDirs.map((raw) => ({ directory: normalizePath(raw), phase: TAKE_PHASE_WAITING_RESTOCK })) : []);
   if (receipts.length) {
-    
-    
+    // 「货架还完不完整」只认**我们的清单**在不在 —— 清货架那一步会把它删掉（施工单 §4）。
+    // 老名字 `00_附件索引.json` 也一起认（老库兼容）。
     const shelfIndexNames = [ATTACHMENT_INDEX_FILE, '00_附件索引.json'];
     const handledUids = new Set();
     for (const receipt of receipts) {
@@ -12949,7 +13187,7 @@ async function restockAttachmentViews({ io, index = null, registry, takenViewDir
       if (!directory) continue;
       let uid = uidByDirectory.get(directory);
       if (!uid) {
-        
+        // 兼容老纸条里的绝对路径：用"以某个对话的目录结尾"来兜（真机 2026-09-15 就是这么漏掉的）
         for (const [knownDir, knownUid] of uidByDirectory) {
           if (directory.endsWith(knownDir)) { uid = knownUid; break; }
         }
@@ -12959,8 +13197,8 @@ async function restockAttachmentViews({ io, index = null, registry, takenViewDir
       handledUids.add(uid);
       const areas = attachmentViewPathsForEntry(resolvedIndex?.conversations?.[uid]).map(normalizePath).filter(Boolean);
       if (!areas.length) { deferred.push({ conversation_uid: uid, directory, reason: 'no-view-path' }); continue; }
-      
-      
+      // 她 2026-09-17 裁定一（2026-09-18 接上）：① 整个货架文件夹不见了 → 不补（她不要这个绑定关系了）；
+      //   ② 已经记过这笔的那条，永远不补。两种都要跟"剪空了"（要补）严格分开。
       const entryForDecision = resolvedIndex?.conversations?.[uid] || null;
       for (const areaDir of areas) {
         const area = await deliveryAreaEntryCount({ io, directory: areaDir, indexNames: shelfIndexNames });
@@ -12980,18 +13218,18 @@ async function restockAttachmentViews({ io, index = null, registry, takenViewDir
   }
   const restocked = [];
   const failed = [];
-  const consumedDirs = [];   
-  
-  
-  
-  
-  
-  
-  
+  const consumedDirs = [];   // **确实补成功**的那些目录 —— 只有它们对应的回执才允许被消掉
+  // ⚠️ 2026-09-18（3.0.99 清理）：下面两处 `existingPaths: scannedPaths || []` 里的 `scannedPaths`
+  //   只在**那条没人调用的 `forceScan` 分支**里被赋值过，所以实际上**永远传的是空数组 `[]`**。
+  //   `[]` 在 `attachmentPathIndexFrom` 里 = "这个库里什么都没有" —— 对**这一批**来说刚好是想要的效果：
+  //   这一格货架已经被证实是空的（`decideRestock` 逐个问过 `listDir`），
+  //   让重画认为"什么都没有" → 它就把清单/名字牌/取货命令老老实实写全，**而且不做全库扫描**。
+  //   ⛔ 别把它改成"扫一次全库传下去"或 `null`：她 2026-09-15 定的规矩是
+  //   **"有纸条时不许扫全库（她什么都没动，不能让她等）"** —— RESTOCK-001 就是钉这条的。
   if ([...starving].length || readyDirs.length) await ensureAttachmentMaterializerHelper({io});
   for (const uid of [...new Set(starving)].sort()) {
     try {
-      
+      // 两边都要写：顶层按分类那份 + 项目视图第 5 层那份
       const multi = await refreshAllAttachmentViewsForEntry({ io, index: resolvedIndex, registry, conversationUid: uid, existingPaths: scannedPaths || [] });
       if (multi.refreshed.length) restocked.push(uid);
       else failed.push({conversation_uid:uid, reason: multi.skipped?.[0]?.reason || multi.reason || 'not_refreshed'});
@@ -12999,15 +13237,15 @@ async function restockAttachmentViews({ io, index = null, registry, takenViewDir
       failed.push({conversation_uid:uid, reason:error?.message || String(error)});
     }
   }
-  
+  // 回执驱动、且**逐个交付区都过了"空不空"这一关**的那一批：按目录补
   for (const { uid, directory } of readyDirs.slice().sort((a, b) => a.directory.localeCompare(b.directory))) {
     try {
       const one = await refreshAttachmentView({ io, registry, index: resolvedIndex, conversationUid: uid, attachmentDirectory: directory, existingPaths: scannedPaths || [] });
       if (one.refreshed || one.unchanged) {
-        
-        
+        // `restocked` 记的是**对话**（不是目录）—— 一条对话有两个交付区，
+        // 两个都写了也只算补了这**一条**（以前整条对话一次写完，所以天然不重复）。
         if (!restocked.includes(uid)) restocked.push(uid);
-        
+        // 铁律：**补成功了才允许消回执**（刷新成功 / 本来就已经是对的，两种都算处理完了）
         consumedDirs.push(directory);
       } else {
         deferred.push({ conversation_uid: uid, directory, reason: one.reason || 'not_refreshed' });
@@ -13024,29 +13262,29 @@ async function restockAttachmentViews({ io, index = null, registry, takenViewDir
     unknown_view_dirs: unknownDirs,
     restocked,
     restocked_count: restocked.length,
-    
+    // 挂回执但**还不能补**的（她还没剪走 / 查不出来）—— 回执必须留着，面板也要能说出原因
     deferred,
     deferred_count: deferred.length,
-    
+    // **确实补成功**的目录：只有它们对应的回执才允许被消掉（她定的铁律）
     consumed_dirs: consumedDirs,
-    
+    // 取货其实没走完（货架还完整、清单还在）→ 这些是**空账凭证**，撤销不会丢任何东西（施工单 §4）
     cancelled_pending: cancelledDirs,
     cancelled_dirs: cancelledDirs.map((entry) => entry.directory),
     failed,
   };
 }
 
-
-
-
-
-
-
-
-
-
-
-
+// 「同名认领」（用户 2026-09-15 点出来的 A/a1 情况）：
+//   同一个东西被上传过两次 → 账上有两条记录。其中一条拿到了本体，另一条没拿到，
+//   于是货架只看到"没拿到的那条"，报"平台拿不到"——哪怕本体就躺在 20_文件库 里。
+//   真机实例：重制版第一部.mp4 / 重置版第二幕.mp4 / 小说三的几个交接件 / 00_项目索引.md …
+//
+// 规矩（宁可少认，绝不认错）：
+//   · 只有**没有本体**的记录才进候选；
+//   · 文件名要**完全一致**（忽略大小写）；
+//   · 库里同名本体必须**只有一种内容**（按 sha256 去重后唯一）；
+//   · 命中后写进账本（谁在什么时候、依据什么认领的），并留任务日志 —— 可查、可回退；
+//   · 认领**不动任何文件**，只是把"这条记录"接到已经存在的本体上。
 async function claimBodiesByUniqueName({ io, index = null, registry, now = () => new Date().toISOString() } = {}) {
   const assets = registry?.assets || {};
   const contents = registry?.contents || {};
@@ -13064,17 +13302,17 @@ async function claimBodiesByUniqueName({ io, index = null, registry, now = () =>
   const missing = [];
   const unverifiable = [];
   for (const asset of Object.values(assets)) {
-    if (!asset || asset.content_id && contents[asset.content_id]) continue;   
+    if (!asset || asset.content_id && contents[asset.content_id]) continue;   // 已经有本体的不动
     const name = String(asset.name || asset.original_filename || asset.aliases?.[0] || '').trim().toLowerCase();
     if (!name) continue;
     const candidates = bodiesByName.get(name);
     if (!candidates || !candidates.size) continue;
     if (candidates.size > 1) { ambiguous.push({ attachment_id: asset.attachment_id, name, candidate_count: candidates.size }); continue; }
     const content = [...candidates.values()][0];
-    
-    
-    
-    
+    // ⚠️ 2026-09-19 修审计 F08：**先证明本体真的在盘上，才认领**。
+    //   以前只看账本 `contents` 里那一格 —— 文件早就被她删了/挪走了，照样把这条标成 `complete`，
+    //   面板上于是出现"已保存"，而盘上什么都没有（**报数跟她看到的实际对不上**）。
+    //   规矩还是那条：**证明不了就不动**（"查不出来"也不许当成"有"）。
     const localPath = normalizePath(content.local_path || '');
     let existsOnDisk = null;
     try {
@@ -13103,16 +13341,16 @@ async function claimBodiesByUniqueName({ io, index = null, registry, now = () =>
   return {
     claimed: claims, claimed_count: claims.length,
     ambiguous_count: ambiguous.length, ambiguous,
-    
+    // 这两档都要能报出来（"没认领"和"认得不对"是两回事，不能都当成 0）
     missing_count: missing.length, missing,
     unverifiable_count: unverifiable.length, unverifiable,
   };
 }
 
-
-
-
-
+// 读"取货纸条"。**必须按行读**（.jsonl = 一行一个 JSON），
+// 不能用 readStateJson——那玩意只会把整份当**一个** JSON 解析：
+// 两行文本立刻被判"损坏"，而且它返回的字段里也没有原文，
+// 于是"补货"永远读不到纸条（真机 2026-09-15 日志里"从来没有补过货"就是这么来的）。
 async function readTakenNotes({ io, path = TAKEN_RECORD_PATH } = {}) {
   let bytes = null;
   try { bytes = await io.read(path); } catch { return { status: 'missing', entries: [], lines: 0 }; }
@@ -13127,14 +13365,14 @@ async function readTakenNotes({ io, path = TAKEN_RECORD_PATH } = {}) {
   return { status: entries.length ? 'ok' : 'unparsable', entries, lines: rawLines.length };
 }
 
-
-
+// 把一个对话的**所有**附件视图都刷新一遍（顶层分类那份 + 项目视图那份）。
+// 用户 2026-09-15：两边都放（都只是名字牌预览），所以写入也必须两边都写。
 async function refreshAllAttachmentViewsForEntry({ io, index = null, registry, conversationUid, existingPaths = null, skipComplete = false, relationsByUid = null } = {}) {
   const resolvedIndex = index || await readJsonOptional(io, INDEX_PATH) || { conversations: {} };
   const entry = resolvedIndex?.conversations?.[String(conversationUid || '')] || null;
   if (!entry) return { refreshed: [], unchanged: [], skipped: [], reason: 'conversation_not_found' };
   const dirs = attachmentViewPathsForEntry(entry);
-  
+  // 已经按对话挑好的关系（批量刷新时调用方只挑一次）——不传就退回老行为（从全账本筛）
   const relations = relationsByUid ? (relationsByUid.get(String(conversationUid || '')) || []) : null;
   const refreshed = [];
   const unchanged = [];
@@ -13159,9 +13397,9 @@ module.exports = {
   ATTACHMENT_MATERIALIZER_PATH,
   TAKEN_RECORD_PATH,
   ATTACHMENT_CMD_VERSION_PATH,
-  
-  
-  
+  // 交付区里"我们的清单"叫什么 —— 调度层下闸门时要问"这个文件夹里有没有我们的清单"
+  //（有清单 = 正常货架，重写也无害；没清单还有东西 = 她取完货还没剪走，一个字都不许写）。
+  // 名字只在这一处定义，别处一律引这个（这个项目吃过"同一个东西两处实现"的亏）。
   ATTACHMENT_INDEX_FILE,
   renderAttachmentView,
   ensureAttachmentMaterializerHelper,
@@ -13186,22 +13424,22 @@ module.exports = {
 
 'use strict';
 
+// axis-flip.js — 换主轴那一趟（**真搬**）：把每一条对话从"现在这条轴"挪到"她选的那条轴"
+//
+// 她 2026-09-18：「**把全库每一条对话都挪一遍，这个没问题，就是得这样子的。**」
+//   ⚠️ 「有这两个轴不代表要把我的这个翻过来」—— **不选就一个字节都不动**（`axisPlacement` 默认那条轴
+//   跟今天逐字一样，AXIS-001 钉着）。这个模块只有在她真的在设置里换了轴之后才会被叫起来。
+//
+// 规矩（跟文件线改名、跟"搬归档进门"同一套，一条都不放松）：
+//   ① 目标位置已经有东西 → **一个字不动**，如实报（绝不覆盖她任何东西）；
+//   ② 每一步：**先复制 → 回读核对 → 记进账本 → 才删旧**（账本没落盘，一个旧文件都不删）；
+//   ③ **只换主轴那一段，文件名一个字节不改**（判据在 `path-plan.movedToAxisPath`）；
+//   ④ 分批、每批落盘 —— 中途关页面，下次接着跑（进度写在 `library-structure.json` 的 `migration`）。
+//
+// 她点头的规则（`path-plan.axisPlacement` 实现）：有项目的按项目摆门外；
+//   没项目的收进 `10_自命名` 门（有命名按命名分、没命名直接散着）；归档 / 已删除永远是门。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ⚠️ 2026-10-01：Word 那一层也加进来（她开了这一层之后，换主轴搬迁得一起带上它）
 const LAYER_KINDS = ['raw', 'json', 'markdown', 'pdf', 'word'];
 const { META_ROOT } = require('../storage/meta-paths');
 const { sha256Hex } = require('../sync/transaction');
@@ -13210,7 +13448,7 @@ const { LAYER_ROOTS, GATE_ROOTS } = require('../sync/path-plan');
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 function dirOf(path) { const parts = normalizePath(path).split('/'); parts.pop(); return parts.join('/'); }
 
-
+/** 纯判据：这一条对话要不要搬、从哪到哪（不碰盘，可单测） */
 function planAxisMove({ entry = null, axis = 'classification', projectName = '' } = {}) {
   if (!entry) return null;
   const { movedToAxisPath } = require('../sync/path-plan');
@@ -13231,10 +13469,10 @@ function planAxisMove({ entry = null, axis = 'classification', projectName = '' 
   return { axis, project_name: String(projectName || ''), moves };
 }
 
-
-
-
-
+/**
+ * 真搬一条对话。
+ * @returns {Promise<{changed:boolean, moved:Array, skipped:Array}>} —— 数目如实报，**永远不抛**
+ */
 async function moveConversationToAxis({ io, entry = null, axis = 'classification', projectName = '', paths = null, persist = null } = {}) {
   const moved = []; const skipped = []; let shelfAbsent = 0;
   const plan = planAxisMove({ entry, axis, projectName });
@@ -13246,17 +13484,17 @@ async function moveConversationToAxis({ io, entry = null, axis = 'classification
 
   for (const move of plan.moves) {
     if (!present.has(move.from)) {
-      
-      
-      
+      // ⚠️ 货架那一格**本来就不存在** = 这条对话没有货架（不是"没搬成"）。
+      //   真机副本上跑出来的教训：304 条对话里 305 处被记成"没搬成"，其实全都是"它压根没有货架"——
+      //   那种数字报给她只会吓人。**"没有"和"失败"必须分开**（这一行就是那条规矩）。
       if (move.isShelf) { shelfAbsent += 1; continue; }
       skipped.push({ kind: move.kind, reason: 'source-missing' }); continue;
     }
     if (present.has(move.to)) { skipped.push({ kind: move.kind, reason: 'target-exists' }); continue; }
     try {
       if (move.isShelf) {
-        
-        
+        // 货架**整格跟着走**（名字牌 + 清单 + 取回命令 + 她还没剪走的真文件），一件都不落下。
+        //   先全拷 + 逐个回读核对 → **账本落盘** → 才删这一格（跟文件那条同一个顺序）。
         // ⚠️ 2026-10-06 真机：原来用 startsWith(`${move.from}/`) 筛成员，
         //   但取回区目录本身也在 present 里，于是被当成了“文件”去 io.read，
         //   报 "The path supplied exists, but was not an entry of requested type."，
@@ -13320,9 +13558,9 @@ async function moveConversationToAxis({ io, entry = null, axis = 'classification
         await io.write(move.to, bytes);
         const back = await io.read(move.to);
         if (back.byteLength !== bytes.byteLength) throw new Error('回读大小不一致');
-        
-        
-        
+        // ⚠️ **先改账本并落盘，才删旧**（跟文件线改名、跟"搬归档进门"同一条规矩：
+        //   账本没落盘就一个旧文件都不删 —— 断电了也只是多一份副本，不会两边都没有）。
+        //   这一处我第一版写反了，是 AXIS-011 把它拦下来的。
         entry[`${move.kind}_path`] = move.to;
         if (entry.paths && typeof entry.paths === 'object') entry.paths[move.kind] = move.to;
         pendingPersist = true;
@@ -13572,7 +13810,7 @@ async function migrateAllToAxis({
     plan.setCategoriesInUse(plan.indexHasCategories(index));
   }
   const entries = Object.entries(index.conversations).filter(([, entry]) => entry && entry.local_state !== 'deleted');
-  
+  // 一次全库路径扫描，**传下去**（绝不每条对话各扫一遍全库 —— 那是 2026-09-15「保存慢」的病根形状）
   const paths = typeof io.listPaths === 'function' ? (await io.listPaths()).map(normalizePath) : [];
   const source = limit > 0 ? entries.slice(0, limit) : entries;
   result.considered = source.length;
@@ -13590,7 +13828,7 @@ async function migrateAllToAxis({
     sinceFlush += 1;
     if (sinceFlush >= batchSize) {
       sinceFlush = 0;
-      if (persistIndex) await persistIndex(index);      
+      if (persistIndex) await persistIndex(index);      // 每批落盘：中途关页面不用重来
       await onProgress({ phase: 'axis-migrated', message: `主视图已换 ${result.conversations} 条（${result.moved} 个文件）` });
     }
   }
@@ -13598,10 +13836,10 @@ async function migrateAllToAxis({
   return result;
 }
 
-
-
-
-
+// 「搬完了没有」——**换轴只在它说"搬完了"之后才算生效**（2026-09-19 修审计 F16 的第三半）。
+//   判据：按目标轴再算一遍每条对话的四层 + 货架该在哪（纯计算，不碰盘），跟账本现在记的位置比。
+//   为什么不能只看"这一趟搬了几个"：中途关页面 / 单条失败时，那一趟搬了 100 条也算"成功退出"，
+//   可库里还有 200 条在老轴上 —— 那种状态下说"主轴已换成 X"就是在骗她（下次保存还会把搬过去的搬回来）。
 function verifyAxisMigration({ index = null, axis = 'classification', projectNameOf = () => '' } = {}) {
   const { movedToAxisPath } = require('../sync/path-plan');
   const entries = Object.entries(index?.conversations || {}).filter(([, entry]) => entry && entry.local_state !== 'deleted');
@@ -13705,8 +13943,8 @@ async function probeLegacyEvidence(io, entries) {
     }
   }
 
-  
-  
+  // Extra files are tolerated. We only recognize a legacy archive after reading
+  // enough structure to prove that it is one of our Conversation records.
   const jsonCandidates = normalized
     .filter((p) => p.toLowerCase().endsWith('.json'))
     .filter((p) => !p.startsWith(`${META_ROOT}/`))
@@ -13734,13 +13972,13 @@ async function readManifest(io, path = LIBRARY_MANIFEST_PATH) {
 
 async function inspectLibraryHandle(rootHandle) {
   const io = createBrowserFsIo(rootHandle);
-  
-  
-  
-  
-  
-  
-  
+  // ⚠️ 先读 manifest（一个文件），**别急着走全库**（2026-09-17 修"打开就是鬼慢"）：
+  //   `detectLibrarySnapshot` 在 manifest 合法时第 75~88 行就直接返回了，`entries` **一个字都用不上**；
+  //   而 `listPaths()` 是把整个库递归走一遍 —— 她真机 1338 个文件夹 / 22432 个文件，
+  //   浏览器里每进一个文件夹都要跟磁盘异步握一次手 = 秒级；偏偏 `app-controller.getLibrary()`
+  //   在"打开面板"这一路上要被叫好几次，于是她要干等好几秒。
+  //   所以这里传 `entries: null` 明确告诉判定"这次没列目录"（判定里那条"空目录"的分支才不会误触发）。
+  //   空库 / 外来库 / 老库（真的需要看里面有什么）照旧走全库 —— 那些不是"每次打开"的路径。
   const manifestRead = await readManifest(io);
   if (manifestRead.error) {
     return {
@@ -13758,14 +13996,14 @@ async function inspectLibraryHandle(rootHandle) {
   if (manifestRead.value) {
     return {
       io,
-      entries: null,   
+      entries: null,   // 判定不需要它；`listPaths()` 谁真需要谁自己去要
       manifest: manifestRead.value,
       detection: detectLibrarySnapshot({ entries: null, manifest: manifestRead.value, legacyMetaManifest: null }),
     };
   }
   const entries = await io.listPaths();
-  
-  
+  // 规范位置没有 manifest 时再看库根老位置：那是"我们自己的库、只差搬家"（账本搬家前建的库）。
+  // 不看这一步的后果：用户用了很久的库会被判成 blocked 而拒之门外。
   let legacyManifest = null;
   if (LEGACY_META_MANIFEST_PATH !== LIBRARY_MANIFEST_PATH) {
     const legacyRead = await readManifest(io, LEGACY_META_MANIFEST_PATH);
@@ -13829,6 +14067,7 @@ module.exports = {
 
 const defaultTransaction = require('../sync/transaction');
 
+// 层数判据只有一处定义（见下面 commit 的注释）：库设置里"存哪几层"
 const { normalizeSaveLayers } = require('./library-structure');
 
 function projectionError(code, message) {
@@ -13856,8 +14095,10 @@ function createConversationProjection({ io, transaction = defaultTransaction, co
 
 
 
+  /* ⚠️ 2026-09-29（她定的，施工单第 7 批）：**这里是全仓唯一决定"这次落哪几层"的地方。**
+        `conversation_projection_json_invalid` / `markdown_empty`（我自己在调查时就点出过这个坑）。 */
   async function commit({ raw = context.raw, json, markdown, sidecar, history = context.history, pdf = null, word = null, layers = context.save_layers } = {}) {
-    const wanted = normalizeSaveLayers(layers);   
+    const wanted = normalizeSaveLayers(layers);   // 缺省 = 现在的行为（json/markdown/pdf 开、word 关）
     if (raw === undefined || raw === null) throw projectionError('conversation_projection_raw_missing', '原始内容缺失');
     if (wanted.json) parseJsonArtifact(json, 'conversation_projection_json_invalid', 'Conversation JSON');
     if (wanted.markdown && !String(markdown ?? '').trim()) throw projectionError('conversation_projection_markdown_empty', '对话 Markdown 为空');
@@ -13868,6 +14109,9 @@ function createConversationProjection({ io, transaction = defaultTransaction, co
     
     
     
+    // 只把"这次要落的层"放进 artifacts / artifactKinds —— 事务那边会自动把
+    // final_paths 也裁成同样的几层（transaction.js 的 final_paths 就是 kinds 映射出来的），
+    // 所以**账本里不会留下没落那层的幽灵路径**。
     const artifacts = { raw, content_state: sidecar };
     const artifactKinds = ['raw', 'content_state'];
     if (wanted.json) { artifacts.json = json; artifactKinds.push('json'); }
@@ -13875,6 +14119,9 @@ function createConversationProjection({ io, transaction = defaultTransaction, co
     
     
     
+    // Word（2026-10-01 她定的：**保存时真产一份**）：生产者是 `extraction/word-docx` 的 `createWordDocx`
+    //   （跟"提取时现渲"**同一处实现** —— 库里那份与拿出去那份是同一个东西）。
+    //   设置里开着、而且真递进来一份才落它 —— 不硬编一个空壳（她没开就一个字节都不产）。
     if (wanted.word && word !== undefined && word !== null) {
       if (!finalPaths.word) throw projectionError('conversation_projection_word_path_missing', 'Word 视图路径缺失');
       artifacts.word = word;
@@ -13888,6 +14135,8 @@ function createConversationProjection({ io, transaction = defaultTransaction, co
     }
     
     
+    // PDF = 可重建阅读视图（2.9.85 语义）：有渲染器则随提交落盘，无则跳过不阻塞正文。
+    //   设置里关掉 pdf → 就算渲染器给了也不落这一层。
     if (wanted.pdf && pdf !== undefined && pdf !== null) {
       if (!finalPaths.pdf) throw projectionError('conversation_projection_pdf_path_missing', 'PDF 视图路径缺失');
       artifacts.pdf = pdf;
@@ -13936,24 +14185,24 @@ module.exports = { createConversationProjection };
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// duplicate-shelf-cleanup.js — 同一条对话出现**多个货架文件夹**时，收掉多余的那些（2026-09-18 审计）
+//
+// 为什么要有它（这是她真机上**当下正在发生**的事）：
+//   拿她真库跑一遍产品自己的审计（`tools/probe-local-audit-truth.cjs`，只读）结果是：
+//     · 《封面标题策划》   —— `attachments: 发现多个同 conversation_id 副本`，多出来那个在
+//        `04_附件/未归类/封面标题策划__e1a997/封面标题策划__e1a997`（**货架里套了一层同名货架**，是我们自己造的）
+//     · 《三平台分发机制研究》—— 同一个 conversation_id 有两个货架文件夹
+//   → 审计把这两条判成"需要你决定"，于是她**每一次保存**都会看到
+//     「1 个对话因本地未决变化未进入本轮（正文未更新）」，而那不是她的动作、她也没有可决定的东西。
+//
+// 判据（照 3.0.79 那条"清自己造的坑"的规矩，一个字都不放松）：
+//   ① **权威的那一份永远不动**：账本里 `attachment_view_path` / `project_views[].path` 指的那几个；
+//   ② 只收"账本不认"的那些多余货架目录；
+//   ③ 只收**里面只有我们生成的东西**（清单 / 取回命令 / 名字牌 / 我们的备份）的目录；
+//      只要还摆着她没剪走的真文件 → **一个字节都不动**，并如实报出来；
+//   ④ 清单读不出来（认不出属于谁）→ 原样留着（宁可留着脏，也不许碰她的东西）。
+//
+// ⚠️ 它只负责"收货架目录"：不写账本、不碰 `20_文件库` 本体、不删对话。
 
 const MANIFEST_NAMES = ['00 附件清单.json', '00_附件索引.json'];
 const CMD_NAME = '01 取回全部附件.cmd';
@@ -13969,7 +14218,7 @@ function isOurShelfMember(name) {
   return false;
 }
 
-
+/** 账本认可的货架目录（分类那份 + 项目视图那几份）—— 权威，绝不动 */
 function authoritativeShelfDirs(entry = null) {
   const out = new Set();
   const add = (value) => { const p = normalizePath(value); if (p) out.add(p); };
@@ -13980,7 +14229,7 @@ function authoritativeShelfDirs(entry = null) {
   return out;
 }
 
-
+/** 账本 → 按 conversation 的几种键（uid / 原生 id / storage id）索引权威目录 */
 function authoritativeDirsByKey(index = null) {
   const map = new Map();
   for (const [uid, entry] of Object.entries(index?.conversations || {})) {
@@ -13995,13 +14244,13 @@ function authoritativeDirsByKey(index = null) {
   return map;
 }
 
-
-
-
-
-
-
-
+/**
+ * 纯判据：同一对话的多个货架里，哪些是"多余的"（该收的）。
+ * @param {object} p
+ * @param {Map<string, Set<string>>} p.authoritative  账本权威目录（按 conversation 键）
+ * @param {Array<{directory:string, owner:string}>} p.shelves  盘上认出来的货架（每条：目录 + 它属于谁）
+ * @returns {{extra: string[], kept: string[], unresolved: string[]}}
+ */
 function pickExtraShelves({ authoritative = new Map(), shelves = [] } = {}) {
   const byOwner = new Map();
   const unresolved = [];
@@ -14018,8 +14267,8 @@ function pickExtraShelves({ authoritative = new Map(), shelves = [] } = {}) {
   for (const [owner, directories] of byOwner) {
     const known = authoritative.get(owner) || new Set();
     for (const directory of directories) {
-      
-      
+      // 账本认的 → 留；账本不认、而且这条对话**有**账本目录 → 多余（该收）；
+      // 账本压根没这条对话的目录（信息不足）→ 留（宁可留着脏）
       if (known.has(directory) || !known.size) kept.push(directory);
       else extra.push(directory);
     }
@@ -14027,10 +14276,10 @@ function pickExtraShelves({ authoritative = new Map(), shelves = [] } = {}) {
   return { extra: extra.sort(), kept: kept.sort(), unresolved: unresolved.sort() };
 }
 
-
-
-
-
+/**
+ * 真做：找出同一条对话多余的货架目录并收掉。
+ * @returns {Promise<{supported:boolean, removed:string[], skipped:Array<{directory:string,reason:string}>, kept:number, checked:number}>}
+ */
 async function cleanDuplicateShelves({ io, index = null, onProgress = async () => {}, now = () => new Date().toISOString() } = {}) {
   const removed = [];
   const skipped = [];
@@ -14073,31 +14322,31 @@ module.exports = { cleanDuplicateShelves, pickExtraShelves, authoritativeShelfDi
 },
 "src/library/export-coverage.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/*
+ * src/library/export-coverage.js —— 「正式导出覆盖」记录（附件 v8 施工清单 §K 第 1 步 / 冻结 §7）
+ *
+ * 它回答的是**一个和附件账本完全不同的问题**：
+ *   「这段现实时间，平台到底被正式读过没有？」
+ *
+ * 为什么必须有它（用户 2026-09-29 冻结的口径）：
+ *   附件时间视图按"现实时间窗口"分档（近 3 / 5 / 7 / 14 天 / 更久），
+ *   但"这段时间有内容"和"这段时间被读过"是**两件完全不同的事**：
+ *     · 7 天没导出过 → 近 3 天应该是「**未导出**」；
+ *       旧实现只会算 `0 / 0`，而 `save_rate` 在分母为 0 时返回 **1（100%）**
+ *       —— 她会以为"查过了、都齐了"，其实那 3 天平台根本没被读过。
+ *     · 有覆盖、但那段时间确实没有新增/更新对话 → 才是「**无新增**」。
+ *   这两件事一旦混了，"附件完整性"就是一句假话。
+ *
+ * 三条硬口径（都有回归测试钉着，见 tests/closure-export-coverage.test.js）：
+ *   ① **选择性导出不许冒充整个时间段已覆盖**（只导了 3 条 ≠ 近 3 天都覆盖了）；
+ *   ② **快速提取不计入覆盖**（它是另一条线）——而且它也不许把已经有的正式覆盖顶掉；
+ *   ③ **多来源不许串账**（旧账号 9 天没导，不许拿新账号的覆盖顶替）。
+ *
+ * 本模块的职责边界：
+ *   · **纯函数**，只吃数据吐数据；不读盘、不写盘、**不联网**（COV-008 扫源码钉死）。
+ *   · 覆盖记录"放在哪"由 `storage/meta-paths.js` 一个地方说了算（META-003 的口径）。
+ *   · 它只是**镜子**：丢了/坏了只是"时间视图暂时说不知道"，下一趟正式导出就补回来。
+ */
 (function (module, exports, require) {
 
 'use strict';
@@ -14106,8 +14355,8 @@ const { META_EXPORT_COVERAGE_PATH } = require('../storage/meta-paths');
 
 const EXPORT_COVERAGE_SCHEMA_VERSION = '1.0';
 const DAY_MS = 86400000;
-
-
+/* 覆盖记录留多少条：它是按来源（scope_key）存的，来源不会多；
+   cap 只是防"每导出一次就多一条、库越用越大"。留 200 条够任何正常用法。 */
 const MAX_EXPORT_COVERAGE_RECORDS = 200;
 
 const SCOPE_MODES = new Set(['all', 'explicit-selection']);
@@ -14120,9 +14369,9 @@ function asString(value) {
   return text || null;
 }
 
-
-
-
+/* 时间一律走这里：读不出来就交 null。
+   ⚠️ 绝不 `new Date(坏值).toISOString()`（会抛），也绝不退回 `new Date()`
+   （那等于"坏时间 = 刚刚导出过"，是最危险的一种乐观）。 */
 function asIsoTime(value) {
   const text = asString(value);
   if (!text) return null;
@@ -14136,12 +14385,12 @@ function asCount(value) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
-
-
-
-
-
-
+/*
+ * 这一趟导出算不算「覆盖」、覆盖到什么程度。
+ *   full    = 完整清单 + 整个来源（不是选择性）→ 可以声明"这个时间段读过了"
+ *   partial = 选择性导出 / 清单不完整 / 清单完整性说不清 → **不许**声明整段覆盖
+ *   none    = 没跑完 / 失败 / 什么都没说 → 不算覆盖
+ */
 function exportCoverageKind({ scopeMode, inventoryCompleteness, status } = {}) {
   if (asString(status) !== 'ok') return 'none';
   if (asString(scopeMode) === 'explicit-selection') return 'partial';
@@ -14158,7 +14407,7 @@ function emptyExportCoverageState() {
   };
 }
 
-
+/* 一条覆盖记录。认不出来（没有 scope_key / 没有可用时间）就交 null —— 不许编。 */
 function normalizeExportCoverageRecord(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const scopeKey = asString(value.scope_key);
@@ -14170,8 +14419,8 @@ function normalizeExportCoverageRecord(value) {
   const kind = asString(value.kind);
 
   const normalizedScopeMode = SCOPE_MODES.has(scopeMode) ? scopeMode : 'explicit-selection';
-  
-
+  /* ⚠️ 认不出来的清单完整性退回 `unknown`（= partial），**不退回 `complete`**。
+     乐观的默认值会让"其实不知道读全没有"被显示成"整段都覆盖了"。 */
   const normalizedCompleteness = COMPLETENESS.has(inventoryCompleteness) ? inventoryCompleteness : 'unknown';
   const normalizedStatus = STATUSES.has(status) ? status : null;
 
@@ -14214,15 +14463,15 @@ function normalizeExportCoverageState(value) {
   return state;
 }
 
-
-
-
-
-
-
-
-
-
+/*
+ * 记一趟导出。
+ * ⚠️ **快速提取不写进来**（口径②）：它不是"正式导出"，写进来会同时犯两个错 ——
+ *    既把"没导出过"冒充成"覆盖了"，又会把原来那趟正式导出的覆盖顶掉。
+ * ⚠️ 失败的/没跑完的那一趟**照记**（`coverage_kind:'none'`）：如实留着，
+ *    这样界面能说"上次导出失败了"，而不是假装什么都没发生。
+ *    但 `latestCoverageForScope` 只挑**被接受的那种**当覆盖依据（见下）。
+ * 返回**新状态**（不改传进来的那个）。
+ */
 function appendExportCoverage(state, entry) {
   const base = normalizeExportCoverageState(state);
   const record = normalizeExportCoverageRecord(entry);
@@ -14236,12 +14485,12 @@ function appendExportCoverage(state, entry) {
   };
 }
 
-
-
-
-
-
-
+/*
+ * 这个来源**最近一次被接受**的正式导出。
+ *   · 只认 `status === 'ok'` 且 `coverage_kind !== 'none'` 的（失败那趟不做依据）；
+ *   · 只认同一个 `scope_key` 的（口径③：**多来源绝不串账**，库里没有这个来源就交 null，
+ *     绝不回退到"全库口径"冒称当前来源 —— 那正是 3.0.193 犯过的错）。
+ */
 function latestCoverageForScope(state, scopeKey, { acceptedOnly = true } = {}) {
   const key = asString(scopeKey);
   if (!key) return null;
@@ -14254,15 +14503,15 @@ function latestCoverageForScope(state, scopeKey, { acceptedOnly = true } = {}) {
   return null;
 }
 
-
-
-
-
-
-
-
-
-
+/*
+ * 某一个现实时间档「被覆盖了没有」。
+ *
+ * `startDays` = 这一档窗口的起点（离现在多少天）；`older` 那一档传 `null`（起点是负无穷）。
+ * 判定只有一句话：**平台得在这一档的窗口之内被正式读过**。
+ *   · 最近一次正式导出是 7 天前、看"近 3 天"（窗口起点 3 天前）→ 7 > 3 → **未导出**；
+ *   · 同一趟导出看"近 7 天"（起点正好 7 天前）→ 覆盖到了。
+ * 这正是冻结文档 §10 场景 2 逐条要求的。
+ */
 function bucketCoverage(record, { now = Date.now(), startDays = null } = {}) {
   if (!record) return 'uncovered';
   if (record.coverage_kind === 'none') return 'uncovered';
@@ -14275,17 +14524,17 @@ function bucketCoverage(record, { now = Date.now(), startDays = null } = {}) {
   return 'covered';
 }
 
-
-
-
-
-
-
-
-
-
-
-
+/*
+ * Conversation 级那段留痕（冻结 §7.2A）。
+ *
+ * ⚠️ 和现有的 `full_save_at` **是两回事**，不能合成一个：
+ *   · `full_save_at` 保留**第一次**的值（`prior.full_save_at || null`），回答的是
+ *     "头一回是什么时候存的"——老代码靠它判断"这条对话进过库没有"；
+ *   · `last_managed_export_at` **每次覆盖写**，回答的是"最近一次正式导出是什么时候"
+ *     ——时间视图的覆盖判定要的就是它。
+ *   · 只有**正式导出**能推进后者：提取 / 打开管理页 / 本地检查 / 补货 / 手工浏览都不行。
+ * 返回**新对象**；认不出的 `kind` 一个字都不动（连 `last_kind` 也不动）。
+ */
 function applyManagedExportStamp(prior, { kind = null, at = null } = {}) {
   const before = prior && typeof prior === 'object' && !Array.isArray(prior) ? prior : {};
   const next = {
@@ -14334,32 +14583,32 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/* file-library-capture.js —— 正式导出侧的「账号文件库」编排（2026-09-30 施工单 §K 第 9 步 / 冻结 §E1）
+ *
+ * 冻结 §E1 的六步：
+ *   ① 正式导出读取账号文件库 ② 形成这次被接受的 snapshot
+ *   ③ 有 Conversation 引用的附件优先 ④ 无引用 / 孤儿冗余其次
+ *   ⑤ 资产写入现有 attachment registry ⑥ 管理页只读 frozen snapshot，**不实时联网发现新对象**
+ * 并明确：**不能把已经删除的「管理 → 全量资产联网对账」原样复活**。
+ *
+ * ⭐ 这一步补的是第㈧批那块拼图的**上游**：
+ *   第㈧批的 `orphanBackupRepairPlan` 只认"文件库里已经知道的那批"（`library_registered`）——
+ *   而在这一批之前，**全工程没有任何代码把这些资产登记进账本**
+ *   （`adapters/chatgpt.js` 的 `fetchAccountFileLibrary` 定义了却**零调用**）。
+ *   不登记，"冻结快照"就是空的，副账永远没有对象可补。
+ *
+ * ⚠️ 这一批**只登记、不下载**：
+ *   取字节归「补齐对话附件」（主账）和「补齐文件库备份」（副账）那两条链。
+ *   把下载排在导出那一趟里会把一趟保存拖成几小时，而 §E1 要的是"**形成** snapshot"。
+ * ⚠️ 本模块**纯函数**：不读盘、不写盘、不联网（真正的联网在适配器那一层，由控制器调）。
+ */
 
 const { attachmentAssetId } = require('../assets/attachment-core');
 
-
+/* 跳过原因（每一项都要能点名说清"为什么没登记它"） */
 const FILE_LIBRARY_SKIP_REASONS = Object.freeze([
-  'no-file-id',            
-  'duplicate-in-listing',  
+  'no-file-id',            // 节点没有 file id → 取不了本体，登记了就是一笔永远补不上的欠账
+  'duplicate-in-listing',  // 同一份快照里重复出现
 ]);
 
 function asString(value) {
@@ -14372,17 +14621,17 @@ function asPositiveNumberOrNull(value) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-
-
+/* 优先级（冻结 §E1 ③④）：有对话引用的先取，没人引用的其次。
+   ⚠️ 这一格**只影响顺序**，不影响该不该登记 —— 两档都要登记，只是抢字节的时候有先后。 */
 const FILE_LIBRARY_PRIORITIES = Object.freeze(['referenced', 'redundancy']);
 
-
-
-
-
-
-
-
+/*
+ * 这一趟该登记哪些（**只算，不写**）。
+ * @param {{registry?:object, listing?:object, referencedFileIds?:Set|Array}} input
+ *   `referencedFileIds` = **账本里已经被对话引用**的那些 `source_file_id`。
+ *   ⚠️ 由调用方先算好交进来：判据不在这里重复一遍（"哪条对话引用了它"是账本的事）。
+ * @returns {{entries:Array, to_register:Array, already_known:string[], skipped:Array, skipped_by_reason:object, listed_count:number}}
+ */
 function planAccountFileLibraryMerge({ registry = null, listing = null, referencedFileIds = null } = {}) {
   const items = Array.isArray(listing?.items) ? listing.items : [];
   const referenced = referencedFileIds instanceof Set
@@ -14390,7 +14639,7 @@ function planAccountFileLibraryMerge({ registry = null, listing = null, referenc
     : new Set((Array.isArray(referencedFileIds) ? referencedFileIds : []).map(String));
   const assets = registry?.assets && typeof registry.assets === 'object' ? registry.assets : {};
 
-  
+  // 账本里已有的按 `source_file_id` 建索引（一件只认第一条，重复的不管）
   const byFileId = new Map();
   for (const asset of Object.values(assets)) {
     const fileId = asString(asset?.source_file_id);
@@ -14428,7 +14677,7 @@ function planAccountFileLibraryMerge({ registry = null, listing = null, referenc
     entries.push({ ...row, attachment_id: null });
   }
 
-  
+  // §E1 ③④：有引用的在前、孤儿的在后（同一档里按 file id 排，保证结果稳定）
   const rank = (row) => FILE_LIBRARY_PRIORITIES.indexOf(row.priority);
   toRegister.sort((a, b) => rank(a) - rank(b) || String(a.source_file_id).localeCompare(String(b.source_file_id)));
 
@@ -14444,15 +14693,15 @@ function planAccountFileLibraryMerge({ registry = null, listing = null, referenc
   };
 }
 
-
-
-
-
-
-
-
-
-
+/*
+ * 把计划落到账本上（**就地改传进来的 registry**，与工程里别的落账函数同一形状）。
+ *
+ * ⚠️ 三条纪律：
+ *   ① **只补空位，绝不覆盖**已有字段 —— 名字/大小/状态是**账本**的账，不是文件库快照的账；
+ *   ② **不写 content、不挂关系**：这一批只登记（下载归另两条链）；
+ *   ③ 新登记的资产**只带"身份 + 文件库位置"**，不带任何"拿到了没有"的状态
+ *      （那由后续的补齐链如实填）。
+ */
 function applyAccountFileLibraryMerge(registry, plan, { at = null, sourceScope = null } = {}) {
   const assets = registry?.assets && typeof registry.assets === 'object' ? (registry.assets) : (registry.assets = {});
   const platform = asString(sourceScope?.platform) || 'chatgpt';
@@ -14465,7 +14714,7 @@ function applyAccountFileLibraryMerge(registry, plan, { at = null, sourceScope =
     if (row.status === 'already-known') {
       const existing = row.attachment_id ? assets[row.attachment_id] : null;
       if (!existing) continue;
-      
+      // 只补空位（`library_node_id` 是这份快照独有的信息）
       if (!asString(existing.library_node_id) && row.library_node_id) { existing.library_node_id = row.library_node_id; enriched += 1; }
       if (existing.library_registered !== true) { existing.library_registered = true; enriched += 1; }
       continue;
@@ -14477,10 +14726,10 @@ function applyAccountFileLibraryMerge(registry, plan, { at = null, sourceScope =
       platform,
       source_file_id: fileId,
       source_pointer: null,
-      
+      // 文件库树上的节点 id（冻结 §C1 点名的那一格；它**只存在于这份快照里**）
       library_node_id: row.library_node_id,
-      
-      
+      // ⚠️ 用「文件库看见的那份」当**初始**名字/大小/类型 —— 它们只是线索，
+      //    真正的名字以后由抓取/补名字那条链按原始数据修正（只补空位，这条是空位）
       original_filename: row.original_filename,
       size_bytes: row.size_bytes,
       mime_type: row.mime_type,
@@ -14494,11 +14743,11 @@ function applyAccountFileLibraryMerge(registry, plan, { at = null, sourceScope =
   return { registered, enriched };
 }
 
-
-
-
-
-
+/*
+ * 这次被接受的文件库 snapshot（冻结 §E1 ②）。
+ * ⚠️ 坏值**如实交空**：时间读不出来 → null；完整性认不出来 → `unknown`
+ *   （**绝不乐观成 `complete`** —— 那会让"其实没读全"被当成"读全了"）。
+ */
 function normalizeFileLibraryCapture(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const scopeKey = asString(value.source_scope?.scope_key) || asString(value.scope_key);
@@ -14534,31 +14783,31 @@ module.exports = {
 
 'use strict';
 
+// flatten-nested-paths.js — 把"一条对话一个文件夹"那种**加深的路径**理平（2026-09-18 审计）
+//
+// 目录规范（冻结）：每个内容层的形状是 `00_原始/<分类>/<对话名__短id>.raw.json`
+//   —— **平铺的对话单文件**，不是"一个对话一个文件夹"。
+//
+// 她库上查实的实例（只读，`tools/probe-folder-per-conversation-truth.cjs`）：**1 条**
+//   《封面标题策划》：
+//     `00_原始/未归类/封面标题策划__e1a997/封面标题策划__e1a997.raw.json`（多套了一层同名文件夹）
+//     `01_JSON/…`、`02_Markdown/…` 同样；`03_PDF` 反而是对的（平铺）。
+//     货架也套了一层：`04_附件/未归类/封面标题策划__e1a997/封面标题策划__e1a997/`。
+//   四个层形状不一致 = 审计把它判成"需要她决定"，于是她**每次保存**都会看到
+//   「1 个对话因本地未决变化未进入本轮」，而那根本不是她的动作。
+//   这种形状正是"deep 审计把货架清单文件当成货架位置 → 假移动 → 自动执行"那个缺陷造出来的
+//   （那个缺陷已在 `local-audit.js` 修掉，这里收拾它留下的历史遗留）。
+//
+// 规矩（一条都不放松）：
+//   ① 只在**形状确实是"加深了一层"**时才动（`<层>/<分类…>/<主干>/<主干>.<后缀>`）；
+//   ② 目标位置已经有东西 → **不动**，如实报（不许覆盖）；
+//   ③ 每一步：先复制 → 回读校验 → 账本落盘 → 才删旧（跟文件线改名同一条规矩）；
+//   ④ 搬空的文件夹只有在我们确认里面没别的东西时才收；
+//   ⑤ 货架嵌套：把**外面那层**当规范形状，里面那层只有全是我们的生成物时才收。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 四层的**默认**目录名（= 现在的样子）。⚠️ 2026-09-30（§V5）：这几个名字**不再是判据** ——
+// 判"这条路径在哪一层"要看名字那半截（她改了号之后 01_JSON / 03_JSON 都得认出来），
+// 所以下面只拿它当"有哪几层"的清单用。
 const LAYER_ROOTS = { raw: '00_原始', json: '01_JSON', markdown: '02_Markdown', pdf: '03_PDF' };
 const layerNumbering = require('./layer-numbering');
 const MANIFEST_NAMES = ['00 附件清单.json', '00_附件索引.json'];
@@ -14575,31 +14824,31 @@ function isOurShelfMember(name) {
   return false;
 }
 
-
-
-
-
+/**
+ * 纯判据：这条对话的**内容层**里哪几层是"加深了一层"的。
+ * @returns {Array<{kind:string, layer:string, from:string, to:string, directory:string}>}
+ */
 function planLayerFlattening(entry = null) {
   const out = [];
   for (const [kind, root] of Object.entries(LAYER_ROOTS)) {
     const current = normalizePath(entry?.[`${kind}_path`]);
     if (!current) continue;
     const parts = current.split('/');
-    if (parts.length < 4) continue;                       
-    
+    if (parts.length < 4) continue;                       // 层/分类/文件 —— 至少 3 段；4 段以上才可能是加深
+    // ⚠️ §V5：认层**只看名字那半截** —— 不再拿写死的 root 去比（她改了号之后那种写法就瞎了）
     const layerHere = layerNumbering.layerFromDirectory(parts[0]);
     if (!layerHere || layerHere.layer !== kind) continue;
     const leaf = parts.at(-1);
     const parent = parts.at(-2);
     if (leaf !== `${parent}${leaf.slice(parent.length)}`) continue;
-    if (!leaf.startsWith(parent) || leaf === parent) continue;   
+    if (!leaf.startsWith(parent) || leaf === parent) continue;   // 文件名要以那个文件夹名为开头
     const target = [...parts.slice(0, -2), leaf].join('/');
     out.push({ kind, layer: root, from: current, to: target, directory: parts.slice(0, -1).join('/') });
   }
   return out;
 }
 
-
+/** 纯判据：货架路径是不是也加深了一层（`…/<主干>/<主干>`） */
 function planShelfFlattening(entry = null) {
   const current = normalizePath(entry?.attachment_view_path);
   const parts = current.split('/').filter(Boolean);
@@ -14610,19 +14859,19 @@ function planShelfFlattening(entry = null) {
   return { from: current, to: parts.slice(0, -1).join('/'), nested: leaf };
 }
 
-
-
-
-
+/**
+ * 真做：把一条对话加深的路径理平。
+ * @returns {Promise<{changed:boolean, moved:Array<{kind:string,from:string,to:string}>, skipped:Array<{kind:string,reason:string}>, directories_removed:string[]}>}
+ */
 async function flattenConversationPaths({ io, entry = null, paths = null, persistIndex = null, now = () => new Date().toISOString() } = {}) {
   const moved = [];
   const skipped = [];
   const directoriesRemoved = [];
   if (!io || !entry) return { supported: false, changed: false, moved, skipped, directories_removed: directoriesRemoved };
 
-  
-  
-  
+  // ⚠️ `paths` 可以由调用方传进来（**全库只扫一次**）。
+  //   不传的话这里每条对话扫一遍全库 —— 她真机 12000+ 条路径，批到 300 条就是 300 遍全库
+  //   （这正是 2026-09-15「保存慢」和 2026-09-16 调度层那个 O(N²) 的病根形状）。
   const all = paths ? [...paths].map(normalizePath) : (typeof io.listPaths === 'function' ? (await io.listPaths()).map(normalizePath) : []);
   const present = new Set(all);
 
@@ -14631,13 +14880,13 @@ async function flattenConversationPaths({ io, entry = null, paths = null, persis
     if (present.has(plan.to)) { skipped.push({ kind: plan.kind, reason: 'target-exists' }); continue; }
     try {
       const bytes = await io.read(plan.from);
-      await io.write(plan.to, bytes);                       
-      const back = await io.read(plan.to);                  
+      await io.write(plan.to, bytes);                       // 先写新
+      const back = await io.read(plan.to);                  // 再回读校验（逐字节）
       if (back.byteLength !== bytes.byteLength) throw new Error('回读大小不一致');
-      entry[`${plan.kind}_path`] = plan.to;                 
+      entry[`${plan.kind}_path`] = plan.to;                 // 账本跟上
       if (entry.paths && typeof entry.paths === 'object') entry.paths[plan.kind] = plan.to;
-      if (persistIndex) await persistIndex();                
-      await io.remove(plan.from);                            
+      if (persistIndex) await persistIndex();                // 账本先落盘
+      await io.remove(plan.from);                            // 才删旧
       moved.push({ kind: plan.kind, from: plan.from, to: plan.to });
       const siblings = all.filter((p) => p.startsWith(`${plan.directory}/`) && p !== plan.from);
       if (!siblings.length) { try { await io.remove(plan.directory, { recursive: true }); directoriesRemoved.push(plan.directory); } catch {  } }
@@ -14646,7 +14895,7 @@ async function flattenConversationPaths({ io, entry = null, paths = null, persis
     }
   }
 
-  
+  // 货架嵌套：外面那层是规范形状
   const shelf = planShelfFlattening(entry);
   if (shelf) {
     const outerMembers = all.filter((p) => p.startsWith(`${shelf.to}/`) && !p.startsWith(`${shelf.from}/`));
@@ -14678,31 +14927,31 @@ module.exports = { planLayerFlattening, planShelfFlattening, flattenConversation
 
 'use strict';
 
+// gate-migration.js — 把「归档 / 已删除」的对话从**分类里**搬进**门**（2026-09-18，按她说的"看意义"改）
+//
+// 她的原话（意思）：「**既然我已经归档了**，那我就不希望我在我自己的分类里面看到它。
+//   **它应该是按 GPT 那样子走**」——ChatGPT 那边归档 = 挪出去，不占你的分类列表。
+//
+// 改之前的样子（她真库实测）：`00_原始` 下面长这样
+//   交流 / 健身 / 占卜 / **已删除** / **归档** / 播客 / 未归类 / …
+//   —— 跟她自己的分类**并排混在一起**（每一层都有这两个）。
+// 改之后（`sync/path-plan.js` 里那条判据）：归档的住 `11_归档/<层>/<原分类>/…`、
+//   删掉的住 `12_已删除/<层>/…`，跟 `10_项目` 那个门一个形状（冻结《00_目录总规范_3.0》§一）。
+//
+// 这个模块负责**把已经躺在分类里的那些搬过去**（她库上：134 条归档 + 3 条已删除）。
+// 规矩（一条都不放松）：
+//   ① 目标位置已经有东西 → **不动**，如实报（不许覆盖）；
+//   ② 每一步：**先复制 → 回读校验 → 记账 → 才删旧**（跟文件线改名同一条规矩）；
+//   ③ 搬完把**空掉的分类目录**（`00_原始/归档` 这类）收掉 —— 那正是"她不想在分类里看到它"的落点；
+//   ④ 货架（名字牌/清单/取回命令 + 她还没剪走的真文件）**整格跟着对话走**，一件都不落下。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ⚠️ 2026-10-01：Word 那一层也加进来（归档/删除要把它一起搬进门，别让它一个人留在分类里）
 const LAYER_KINDS = ['raw', 'json', 'markdown', 'pdf', 'word'];
 
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 function dirOf(path) { const parts = normalizePath(path).split('/'); parts.pop(); return parts.join('/'); }
 
-
+/** 纯判据：这条对话该不该搬、从哪到哪（不碰盘，可单测） */
 function planGateMove(entry = null) {
   if (!entry) return null;
   const folder = normalizePath(entry?.classification?.folder || '');
@@ -14731,10 +14980,10 @@ function planGateMove(entry = null) {
   return { gate, moves, shelf };
 }
 
-
-
-
-
+/**
+ * 真做：把一条对话的层与货架搬进门里。
+ * @returns {Promise<{changed:boolean, moved:Array, skipped:Array, directories_removed:string[]}>}
+ */
 async function moveConversationIntoGate({ io, entry = null, paths = null, persist = null, now = () => new Date().toISOString() } = {}) {
   const moved = [];
   const skipped = [];
@@ -14751,14 +15000,14 @@ async function moveConversationIntoGate({ io, entry = null, paths = null, persis
     if (present.has(move.to)) { skipped.push({ kind: move.kind, reason: 'target-exists' }); continue; }
     try {
       const bytes = await io.read(move.from);
-      await io.write(move.to, bytes);                       
-      const back = await io.read(move.to);                  
+      await io.write(move.to, bytes);                       // 先写新
+      const back = await io.read(move.to);                  // 回读校验
       if (back.byteLength !== bytes.byteLength) throw new Error('回读大小不一致');
       entry[`${move.kind}_path`] = move.to;
       if (entry.paths && typeof entry.paths === 'object') entry.paths[move.kind] = move.to;
       pendingPersist = true;
-      if (persist) { await persist(); pendingPersist = false; }   
-      await io.remove(move.from);                           
+      if (persist) { await persist(); pendingPersist = false; }   // 记账先落盘
+      await io.remove(move.from);                           // 才删旧
       moved.push({ kind: move.kind, from: move.from, to: move.to });
     } catch (error) {
       skipped.push({ kind: move.kind, reason: `failed: ${String(error?.message || error)}` });
@@ -14797,15 +15046,15 @@ async function moveConversationIntoGate({ io, entry = null, paths = null, persis
 
   if (pendingPersist && persist) { await persist(); pendingPersist = false; }
 
-  
-  
-  
-  
-  
+  // 搬空之后把**空掉的分类目录**收掉：`00_原始/归档/未归类` → `00_原始/归档` 一路往上。
+  //   这正是"她不想在自己的分类里看到它"的落点 —— 不收掉的话，那些空文件夹还杵在分类列表里。
+  //   ① 只碰名字里带 `归档`/`已删除` 那一段的目录；
+  //   ② "空不空"用 `io.listDir` 问（真机有这个能力），拿不到才退回"看有没有东西在它下面"；
+  //   ③ **从深到浅、反复几轮**：先收掉 `…/归档/未归类`，`…/归档` 才变成空的。
   const isEmptyDir = async (dir) => {
     if (typeof io.listDir === 'function') {
       try { const names = await io.listDir(dir); return Array.isArray(names) && names.length === 0; }
-      catch { return false; }                     
+      catch { return false; }                     // 不是目录 / 读不了 → 一律不许碰
     }
     const listing = typeof io.listPaths === 'function' ? (await io.listPaths()).map(normalizePath) : [];
     return !listing.some((p) => p.startsWith(`${dir}/`));
@@ -14815,10 +15064,10 @@ async function moveConversationIntoGate({ io, entry = null, paths = null, persis
     const candidates = [...new Set(listing.flatMap((p) => {
       const parts = normalizePath(p).split('/').filter(Boolean);
       const out = [];
-      
-      
-      
-      
+      // ⚠️ 要**包含自己那一层**（`i <= parts.length`）：空文件夹本身也出现在 listPaths 里，
+      //   不把它算成候选的话，`00_原始/归档/未归类` 永远轮不到（它就收不掉了）。
+      //   文件会不会被误收？不会：下一个判据用 `io.listDir` 问"这是不是空目录"，
+      //   对文件会抛 → 直接放过（宁可留着，也绝不删她的文件）。
       for (let i = 1; i <= parts.length; i += 1) out.push(parts.slice(0, i).join('/'));
       return out;
     }))]
@@ -14835,10 +15084,10 @@ async function moveConversationIntoGate({ io, entry = null, paths = null, persis
   return { supported: true, changed: moved.length > 0, gate: plan.gate, moved, skipped, directories_removed: directoriesRemoved, at: now() };
 }
 
-
-
-
-
+/**
+ * 全库一趟：把所有还在分类里的归档/已删除对话搬进门。
+ * @returns {Promise<{supported:boolean, conversations:number, moved:number, skipped:number, directories_removed:string[], details:Array}>}
+ */
 async function migrateAllToGates({ io, index = null, persistIndex = null, onProgress = async () => {}, now = () => new Date().toISOString() } = {}) {
   const details = [];
   if (!io || !index) return { supported: false, conversations: 0, moved: 0, skipped: 0, directories_removed: [], details };
@@ -14873,44 +15122,44 @@ module.exports = { planGateMove, moveConversationIntoGate, migrateAllToGates };
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// layer-catchup.js — 「**解冻之后补齐**」（她 2026-10-01 定的，库外《已冻结的决定》§V5 末尾）
+//
+// 她的原话意思：
+//   「它也和一个**向量**一样……**冻结的时候是啥样，解冻之后其他的库是啥样，你就对齐其他的库**」
+//
+// 说清这条为什么必要：
+//   · 一层被**冻结**的时候，插件**不管它**（不写 / 不搬 / 不删 / 不改名）—— 这是 §V5 的铁规矩；
+//   · 可那段时间里**别的层还在动**：那几条对话可能被**归档**、被**放进回收**、被**挪分类**、被**改名**；
+//   · 于是解冻那一刻：冻着的那一层还躺在**老位置**（分类里 / 老名字），
+//     而别的层已经在**门里**（`11_归档/…` / `12_已删除/…`）或者换了新名字 —— 两边对不上。
+//   · 她定的做法：**拿账本对一遍、把这一层对齐到跟其他层一样**（不是让它自己留在原地）。
+//
+// ⚠️ 判据**只有一处**：目标位置一律问 `sync/path-plan.js` 的 `conversationAssetPathsForEntry()`
+//   —— 那是全工程算"这一层该在哪"的唯一权威（跟"搬进门" `library/gate-migration.js`、
+//   "落位重写" `management/actions.js` 用的是同一个）。**这里绝不许自己拼路径。**
+// ⚠️ 搬的规矩跟文件线改名/搬进门**完全一样**（一条都不放松）：
+//   ① 目标已经有东西 → **不动**，如实报（不许覆盖）；
+//   ② 每一步：**先写新的 → 回读核对（大小）→ 记账落盘 → 才删旧的**；
+//   ③ 源不在了 / 这一层她没开（目标是 null）→ **跳过并如实报**，绝不当成"搬好了"；
+//   ④ 一件没成不许把整趟打断（长任务不许把她页面搞崩）。
 
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 
-
-
-
-
+/**
+ * 纯判据：这一层的这份文件"现在在哪 / 账本口径该在哪"（不碰盘，可单测）。
+ * @returns {{kind:string, from:string, to:string}|null} 不需要动就返回 null
+ */
 function planLayerCatchup({ entry = null, kind = '', target = null } = {}) {
   if (!entry || !kind) return null;
   const from = normalizePath(entry[`${kind}_path`] || entry?.paths?.[kind] || '');
-  
-  
+  // ⚠️ 目标由调用方从**唯一那一处**（`conversationAssetPathsForEntry`）算好再传进来；
+  //   这样这个函数是纯的、能单测，也不会在这里悄悄多出第二种算法。
   const to = normalizePath(target);
   if (!from || !to || from === to) return null;
   return { kind, from, to };
 }
 
-
+/** 一条对话里，这一层该对齐到哪（问唯一那一处） */
 function targetPathForLayer({ entry, kind, conversationAssetPathsForEntry }) {
   const target = conversationAssetPathsForEntry({
     title: entry?.title || '未命名对话',
@@ -14921,17 +15170,17 @@ function targetPathForLayer({ entry, kind, conversationAssetPathsForEntry }) {
   return target ? target[kind] : null;
 }
 
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * 真做：把**一个层**的所有文件对齐到账本口径的位置。
+ *
+ * @param {object}   p
+ * @param {object}   p.io             —— 库的读写口（read/write/remove/listPaths）
+ * @param {object}   p.index          —— 账本
+ * @param {string}   p.kind           —— 哪一层（raw/json/markdown/pdf/word）
+ * @param {function} p.persist        —— 记账落盘（**排在删旧之前**）
+ * @param {function} p.onlyUids       —— 只做这几条（可空 = 全库；给"刚解冻的那几条"用）
+ * @returns {Promise<{supported:boolean, changed:boolean, moved:Array, skipped:Array, planned:number}>}
+ */
 async function catchUpLayerFiles({
   io = null,
   index = null,
@@ -14945,7 +15194,7 @@ async function catchUpLayerFiles({
   const moved = [];
   const skipped = [];
   if (!io || !index || !kind) return { supported: false, changed: false, moved, skipped, planned: 0 };
-  
+  // 判据那一处必须由调用方注入（免得这个模块自己去 require 出一份"第二个算法"）
   const pathsFor = conversationAssetPathsForEntry || require('../sync/path-plan').conversationAssetPathsForEntry;
 
   const wanted = onlyUids ? new Set([...onlyUids].map(String)) : null;
@@ -14953,12 +15202,12 @@ async function catchUpLayerFiles({
   const all = typeof io.listPaths === 'function' ? (await io.listPaths()).map(normalizePath) : [];
   const present = new Set(all);
 
-  
+  // 先算清"要动哪几件"（只算不动的这一半，方便如实报数）
   const plans = [];
   for (const [uid, entry] of entries) {
     if (!entry) continue;
     if (wanted && !wanted.has(String(uid)) && !wanted.has(String(entry.conversation_uid || '')) && !wanted.has(String(entry.conversation_id || ''))) continue;
-    
+    // ⚠️ 只有"这一层在账本里有地址"的才轮到它（她从没存过这一层 → 不关它的事）
     const plan = planLayerCatchup({ entry, kind, target: targetPathForLayer({ entry, kind, conversationAssetPathsForEntry: pathsFor }) });
     if (plan) plans.push({ uid: String(uid), entry, plan });
   }
@@ -14973,13 +15222,13 @@ async function catchUpLayerFiles({
     if (present.has(plan.to)) { skipped.push({ kind, uid: item.uid, from: plan.from, to: plan.to, reason: 'target-exists' }); continue; }
     try {
       const bytes = await io.read(plan.from);
-      await io.write(plan.to, bytes);                       
-      const back = await io.read(plan.to);                  
+      await io.write(plan.to, bytes);                       // ① 先写新的
+      const back = await io.read(plan.to);                  // ② 回读核对
       if (back.byteLength !== bytes.byteLength) throw new Error('回读大小不一致');
-      item.entry[`${kind}_path`] = plan.to;                 
+      item.entry[`${kind}_path`] = plan.to;                 // ③ 记账
       if (item.entry.paths && typeof item.entry.paths === 'object') item.entry.paths[kind] = plan.to;
-      if (persist) await persist();                          
-      await io.remove(plan.from);                            
+      if (persist) await persist();                          // 记账**落盘**（排在删旧之前）
+      await io.remove(plan.from);                            // ④ 才删旧的
       present.delete(plan.from);
       present.add(plan.to);
       moved.push({ kind, uid: item.uid, from: plan.from, to: plan.to });
@@ -14993,7 +15242,7 @@ async function catchUpLayerFiles({
   return { supported: true, changed: moved.length > 0, moved, skipped, planned: plans.length, at: now() };
 }
 
-
+/** 一句话（给她看；"没有"和"失败"分开说） */
 function layerCatchupMessage({ kind = '', label = '', planned = 0, moved = [], skipped = [] } = {}) {
   const name = label || kind || '这一层';
   if (!planned) return `${name}：不用补（资料库记录口径和盘上一致）`;
@@ -15021,26 +15270,26 @@ module.exports = {
 (function (module, exports, require) {
 
 'use strict';
-
+// 错的话术只有一处（见 runtime/error-report.js 的模块头）：人话 / 你的东西动没动 / 一条出路。
 const errorReport = require('../runtime/error-report');
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// layer-layout-apply.js —— 把「层目录换个名字」这件事**真的做掉**（§V5 第 (3) 件的执行那一半）
+//
+// 她 2026-09-30 定的（§V5）：设置里点着排号 → 按**保存** → 才动盘；动盘只有 **建 / 原地改名 / 加「（冻结）」**，
+//   **一个都不许删**（她原话：「如果你在插件里面删了，到时候又说是我让你删的，那不就完蛋了吗？」）。
+//
+// ⚠️ 硬事实：**`io` 没有"改名"这个能力**（只有 read/write/remove/exists/stat/listPaths/listDir）。
+//   所以"把一个层目录 `03_PDF` 改成 `01_PDF`"只能是：**里面每个文件**
+//     ① 读到字节 → ② 写到新路径 → ③ **读回来核对**（字节数 + 指纹）→ ④ 记账改指 → ⑤ 才删旧的那一份。
+//   这条顺序是她库里所有改名的老规矩（`assets/attachment-body-rename.js` 就是这么写的），
+//   做错任何一条都是在毁她的库：
+//     · 先删后写 → 中途断电 = 文件没了；
+//     · 不核对就记账 → 账本指着一个不完整的文件（她打开就是"文件坏了"）；
+//     · 记账前删旧 → 两头都没有。
+//
+// ⚠️ 还有三条（都是她的规矩 / 真机教训的形状）：
+//   ① **目标已经存在就别动**（`01_PDF` 已在 → 如实报"跳过：目标已被占"，**绝不覆盖**）；
+//   ② **分批 + 每批落盘 + 能续**（她一层几千个文件，中途关页面很正常）；
+//   ③ **失败就停、如实报**，不许硬来、不许把没做完说成做完了。
 
 const DEFAULT_BATCH_SIZE = 40;
 
@@ -15068,9 +15317,9 @@ async function sha256Hex(bytes, cryptoImpl) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-
-
-
+/* 盘上这个目录下面**有哪些文件**（只列这一格，不走全库）。
+   `listPaths()` 会扫全库（她真机两万多条路径）→ 所以我们**在调用方给的范围里**过滤；
+   调用方拿到的 `paths` 必须已经是从 `listPaths()`（或等价的一次全库列）来的 —— 见 `collectLayerFiles`。 */
 function filesUnder(paths, directory) {
   const prefix = withTrailing(directory);
   return (Array.isArray(paths) ? paths : [])
@@ -15079,7 +15328,7 @@ function filesUnder(paths, directory) {
     .sort();
 }
 
-
+/* 一次全库列，然后挑出这一层下面的文件（**整个动作只列一次**，几趟改名共用）。 */
 async function collectLayerFiles(io, directories) {
   if (typeof io?.listPaths !== 'function') return null;
   const all = await io.listPaths();
@@ -15088,13 +15337,13 @@ async function collectLayerFiles(io, directories) {
   return out;
 }
 
-
-
-
-
-
-
-
+/* 改一个层目录的名字。**只搬这一层下面的文件**；账本由调用方通过 `mapPath` + `commitLedger` 负责。
+   参数：
+     · from / to       ：老名字 → 新名字（都必须是"层目录"那一层的名字）
+     · mapPath(p)      ：老路径 → 新路径（调用方在这里把"记账要改指"的那份路径一起算出来）
+     · commitLedger(pairs)：核对过之后、删旧之前，把账本改指（**必须落盘**）
+     · onProgress(e)   ：念进度（她要看"还剩多少"）
+   返回：`{ok, moved, failed, skipped, remaining, stopped}` —— 失败**不抛**，如实报（长任务不许把她页面打断）。 */
 async function applyLayerRename({
   io,
   from,
@@ -15110,7 +15359,7 @@ async function applyLayerRename({
   const target = normalizePath(to);
   if (!source || !target) throw new Error('applyLayerRename 需要 from 与 to');
   if (source === target) return { ok: true, moved: 0, failed: [], skipped: [], remaining: [], stopped: false };
-  
+  // ⚠️ 目标已经被占：**绝不动**（可能是她自己的东西，也可能是同名层）—— 如实报，交给人看
   if (await exists(io, target)) {
     return { ok: false, moved: 0, failed: [], skipped: [{ reason: 'target-exists', directory: target }], remaining: [], stopped: true };
   }
@@ -15127,7 +15376,7 @@ async function applyLayerRename({
     try {
       const bytes = await io.read(oldPath);
       await io.write(newPath, bytes);
-      
+      // ③ **读回来核对**：字节数 + 指纹都要对得上，才算"写成功了"
       const back = await io.read(newPath);
       const sameLength = Number(back?.length) === Number(bytes?.length);
       const wantHash = await sha256Hex(bytes, cryptoImpl);
@@ -15146,18 +15395,18 @@ async function applyLayerRename({
     }
   }
   if (failed.length) {
-    
+    // **失败就停**：不记账、不删旧 —— 下一趟再来（已经搬过去的那些，下一趟会因为"目标已存在"被跳过并核对）
     await onProgress({ phase: 'layer-rename', position: moved.length, total: list.length, message: `有 ${failed.length} 个没搬成，先停下来（旧的都还在）` });
     return { ok: false, moved: moved.length, failed, skipped, remaining: list.length - moved.length, stopped: true };
   }
-  
+  // ④ 记账（调用方落盘）；落盘失败 → **不删旧**，如实报
   if (typeof commitLedger === 'function') {
     try { await commitLedger(moved); }
     catch (error) {
       return { ok: false, moved: moved.length, failed: [{ reason: `资料库记录没落盘：${errorReport.friendlyError(error)}` }], skipped, remaining: 0, stopped: true };
     }
   }
-  
+  // ⑤ 旧的那一份才删（删不掉也不影响正确性：账本已经指着新路径，下次对账会报"不在账上的文件"，无害）
   const notRemoved = [];
   for (const item of moved) {
     try { await io.remove(item.from); } catch { notRemoved.push(item.from); }
@@ -15167,14 +15416,14 @@ async function applyLayerRename({
   return { ok: true, moved: moved.length, failed: [], skipped, remaining: 0, stopped: false, old_files_left: notRemoved };
 }
 
-
+/* 「（冻结）」/「解冻」都是**改名**，走上面同一条路（她原话：「他走的也是同一条改名的这个路」） */
 async function applyLayerFreeze(options = {}) {
   return applyLayerRename(options);
 }
 
-
-
-
+/* 「建」：**没有"建空目录"这个动作** —— `io` 只能写文件。
+   所以"启用了但盘上还没有这一层"这件事**不需要做什么**：第一次保存对话时，写文件自然就把目录建出来了。
+   这一条**如实写在这里**，免得以后有人以为漏做了一步。 */
 function createLayerIsImplicit() {
   return '启用了但盘上还没有这一层：不用专门建 —— 第一次保存时写文件就会把目录建出来。';
 }
@@ -15195,25 +15444,25 @@ module.exports = {
 (function (module, exports, require) {
 
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
+// layer-layout-plan.js —— 「按她排的号，盘上要动哪几个目录」= **只读地算清楚、说人话**
+//
+// 她 2026-09-30 定的（§V5）：设置里点着排号 → 按**保存** → 才会去动盘；
+//   动盘只有三种：**建**（开了但盘上没有）/ **原地改名**（只换前缀、层名不改）/ **加「（冻结）」**（盘上有、这次关了）；
+//   **一个都不删**（她原话：「如果你在插件里面删了，到时候又说是我让你删的，那不就完蛋了吗？」）。
+//
+// ⚠️ 这一份**只读**：它只算"要动什么"、并说成人话（给她看）。**一个字节都不动盘。**
+//   真动盘（改名/建/冻结）是单独的一步，而且有一条硬要求：
+//   `io` **没有"改名"这个能力**（只有 read/write/remove/exists/stat/listPaths/listDir），
+//   所以改一个层目录 = 把里面每个文件"写新的 → 读回核对 → 账本改指 → 才删旧的"（跟她库里那些改名同一套规矩）。
+//   那一刀必须**先念清单、能续、失败就停**，所以它跟这一份分开做。
+//
+// 算盘用的是 `library/layer-numbering.js` 的 `planLayerLayout`（纯函数，她举的例子都钉在测试里）。
 
 const { planLayerLayout, layerLayoutText, normalizeLayerOrder, layerDirectories, layerFromDirectory } = require('./layer-numbering');
 
-
+// 盘上现在有哪几个顶层目录（**只列一层**，不走全库 —— 她 2026-09-15 定的"别每次打开面板就走全库"）
 async function readTopLevelDirectories(io) {
-  if (!io || typeof io.listDir !== 'function') return null;   
+  if (!io || typeof io.listDir !== 'function') return null;   // 数不出来就是"不知道"，不许当"空"
   try {
     const names = await io.listDir('.');
     return Array.isArray(names) ? names : null;
@@ -15225,18 +15474,18 @@ async function readTopLevelDirectories(io) {
   }
 }
 
-
+// 只留"顶层"那一段（listDir('.') 给的是名字；万一给了路径就切第一段）
 function topNames(names) {
   return (Array.isArray(names) ? names : [])
     .map((name) => String(name || '').replace(/\\/g, '/').split('/').filter(Boolean)[0] || '')
     .filter(Boolean);
 }
 
-
-
-
-
-
+/* 算这一趟"要动什么"。
+   ⚠️ 两条不许含糊的地方（都是真机教训的形状）：
+     ① **读不到盘上有什么**（`existing === null`）时：**不许**当成"什么都没有"（那会算出"全都得建"），
+        而是如实标 `checked: false`，并让调用方**别动盘**；
+     ② 关掉的那一层**只说"冻结"**，说法里**不许出现"删"**（`layerLayoutText` 已经保证）。 */
 async function planLayerLayoutForLibrary({ io = null, structure = null, toOrder = null, attachmentsWanted = true } = {}) {
   const fromOrder = normalizeLayerOrder(structure?.layer_order);
   const target = normalizeLayerOrder(toOrder || fromOrder);
@@ -15245,24 +15494,24 @@ async function planLayerLayoutForLibrary({ io = null, structure = null, toOrder 
   const plan = planLayerLayout({ fromOrder, toOrder: target, existing, attachmentsWanted });
   const checked = Array.isArray(existing);
   return {
-    checked,                                   
+    checked,                                   // 盘上数到了吗（没数到就不许动盘）
     from_order: fromOrder,
     to_order: target,
-    dirs: layerDirectories(target),            
-    plan,                                      
+    dirs: layerDirectories(target),            // 她排完之后，每一层该叫什么
+    plan,                                      // 原始的四张单子（建/改名/冻结/解冻）
     changed: plan.create.length + plan.rename.length + plan.freeze.length + plan.thaw.length > 0,
-    text: layerLayoutText(plan),                
-    on_disk: checked ? [...new Set(existing.filter((name) => layerFromDirectory(name)))] : null,   
+    text: layerLayoutText(plan),                // 给她看的人话
+    on_disk: checked ? [...new Set(existing.filter((name) => layerFromDirectory(name)))] : null,   // 盘上认得出的层目录（去重）
     note: checked ? '' : '没能读到盘上现在有哪些目录（这次只算不动的部分）—— 要动盘之前必须先读得到。',
   };
 }
 
 module.exports = { planLayerLayoutForLibrary, readTopLevelDirectories, topNames, remapLayerPaths };
 
-
-
-
-
+/* 「记账改指」的**纯函数**：把账本/台账里所有**以老目录开头**的路径换成新目录开头的那一份。
+   为什么是纯函数：改一层目录名要动账本里几百上千条路径，这活儿必须能单测、不能靠"跑一遍看看"。
+   ⚠️ 只换**整段目录前缀**（`03_PDF/...` → `01_PDF/...`），不做任何模糊匹配：
+      `03_PDF2/...` 这种**不许**被误伤（所以比的是 `${from}/`）。 */
 function remapLayerPaths(value, { from = '', to = '' } = {}) {
   const source = String(from || '').replace(/\/+$/, '');
   const target = String(to || '').replace(/\/+$/, '');
@@ -15293,28 +15542,28 @@ function remapLayerPaths(value, { from = '', to = '' } = {}) {
 (function (module, exports, require) {
 
 'use strict';
+// layer-numbering.js —— **「层」和「目录名」的唯一一处说了算**（她 2026-09-30 定的规矩）
+//
+// 她定的话（已冻结《已冻结的决定_2026-09-22.md》§V5）：
+//   · **号不是给某一层的固定号，是"排在第几位"**；你启用了哪几样就那几样排号，没启用的不占号；
+//   · **原始永远是 00**，不参与排；
+//   · 顺序由她自己**点**出来（点第一个就是 01）；**改了顺序，盘上那个目录原地改名**；
+//   · **附件 = 最大的那个号 + 1（N+1）**；
+//   · 没启用、但本地已经有那个文件夹 → 名字后面加「（冻结）」；**东西一个都不删**；
+//   · 号**连号**（中间关掉一个，后面的往上顶一格）；她原话：「不连号那我直接固定就好了，我还这么麻烦干嘛」。
+//
+// ⚠️ **两条铁律**（写在这里，免得以后有人图省事破坏它）：
+//   ① **只换前缀，层名一个字不改**（`03_PDF` → `01_PDF`）。所以"认一个目录是哪一层"**只看名字那半截**，
+//      不看号 —— 这正是 `layerFromDirectory()` 存在的理由：全工程认层都用它，别再用 `startsWith('01_JSON')`。
+//   ② **默认顺序 = 现在的样子**（json / markdown / pdf）。2.9.85 用户的库就是 `01_JSON / 02_Markdown /
+//      03_PDF / 04_附件`，按默认顺序算出来的号**一模一样** → 升级上来一个字节都不用动。
+//
+// 这一层是**纯函数**（不碰 io、不读盘）：算号、算目录名、算"要动哪几个目录"。真动盘在调用方。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 「你启用了哪几样」只认这几样（顺序就是默认顺序；`raw` 不在里面 —— 它永远是 00，不参与排）
 const LAYER_KEYS = Object.freeze(['json', 'markdown', 'pdf', 'word']);
 const DEFAULT_LAYER_ORDER = Object.freeze(['json', 'markdown', 'pdf']);
-
+// 层名（**只换前缀、这个名字永远不动**，认目录也靠它）
 const LAYER_NAMES = Object.freeze({ raw: '原始数据', json: 'JSON', markdown: 'Markdown', pdf: 'PDF', word: 'Word', attachments: '附件' });
 const RAW_DIRECTORY = '00_原始数据';
 const FREEZE_SUFFIX = '（冻结）';
@@ -15323,9 +15572,9 @@ function isLayerKey(value) {
   return LAYER_KEYS.includes(String(value || ''));
 }
 
-
-
-
+// 设置里存的那一份顺序：只留认得的、去重、保持她排的先后。
+// ⚠️ 空的不当"全都不要" —— 她真的全清除过？那也得至少留一层（否则没有东西可存，产品就没法跑）。
+//   所以"空"退回默认（跟老库/读坏了的处理一致），真要"一层都不存"是另一件事（现在不支持）。
 function normalizeLayerOrder(value) {
   if (!Array.isArray(value)) return [...DEFAULT_LAYER_ORDER];
   const out = [];
@@ -15337,7 +15586,7 @@ function normalizeLayerOrder(value) {
   return out;
 }
 
-
+// 她排的顺序 → 每一层的号 + 附件的号（附件 = 最大号 + 1）
 function layerNumbering(orderInput) {
   const order = normalizeLayerOrder(orderInput);
   const numbers = {};
@@ -15349,7 +15598,7 @@ function pad(number) {
   return String(number).padStart(2, '0');
 }
 
-
+// 她排的顺序 → **盘上真正的目录名**（写文件的人只许从这里拿名字）
 function layerDirectories(orderInput) {
   const { order, numbers, attachments } = layerNumbering(orderInput);
   const dirs = { raw: RAW_DIRECTORY };
@@ -15358,28 +15607,28 @@ function layerDirectories(orderInput) {
   return dirs;
 }
 
-
+// 默认那套（= 现在盘上的样子）—— 老库、老测试、老行为都按它
 const DEFAULT_LAYER_DIRECTORIES = Object.freeze(layerDirectories(DEFAULT_LAYER_ORDER));
 
-
-
-
-
-
-
-
-
-
-
-
-
+/* ⚠️ 2026-10-01（她看完"场景二"之后补的一条）：**关着但还在盘上的那几层也要排号**，
+   而且是**接着附件往下连**：
+     · 开着的层：`01`..`0N`（按她点的顺序）
+     · 附件：`0(N+1)`   ← 这条规矩没变
+     · **冻结的**：`0(N+2)`、`0(N+3)`…（接着附件往下排，**连号、不许跟别人撞号**）
+   她的原话（意思）：「冻结的其实可以和附件走同一条路 —— 附件不是 N+1 吗？那冻结的就是在附件的情况下再 N+1」
+   「如果你是开着两个、冻结了两个，那就是 N+1（附件）；后面那个识别到附件已经是 N+1 了，那它就是 N+2」。
+   ⚠️ **为什么要单拎一处**：以前"冻结"只是**在原来的名字后面加两个字** → 于是 `01_JSON（冻结）`
+      会跟活着的 `01_Markdown` **撞号**（她一眼就看出来了：「附件是 03，那 JSON 和 markdown 应该是 04、05 才对」）。
+   ⚠️ 冻结的那几个**按固定次序**排：JSON → Markdown → PDF → Word → 附件（不看历史、永远算得出同一个结果）。
+   ⚠️ 附件自己也关掉时（`save_attachments` 关）：它也是"冻结的那一个"，就落在冻结序列里它自己那个位子
+      —— 那串号从 `0(N+1)` 起（因为 N+1 没人占着）。 */
 function frozenLayerDirectories({ order = null, frozen = [], attachmentsWanted = true } = {}) {
   const { order: live } = layerNumbering(order);
   const attachmentsFrozen = attachmentsWanted === false;
   const keys = [...LAYER_KEYS, 'attachments'].filter((key) => {
     if (!(frozen || []).includes(key)) return false;
-    if (key === 'attachments') return attachmentsFrozen;              
-    return !live.includes(key);                                        
+    if (key === 'attachments') return attachmentsFrozen;              // 附件关着才轮得到它
+    return !live.includes(key);                                        // 开着的层不可能同时又冻着
   });
   const first = live.length + (attachmentsFrozen ? 0 : 1) + 1;
   const dirs = {};
@@ -15387,13 +15636,13 @@ function frozenLayerDirectories({ order = null, frozen = [], attachmentsWanted =
   return dirs;
 }
 
-
-
-
-
-
-
-
+/* ⚠️ 2026-09-30：**"这一趟生效的目录名"就住在这一层**（不住在 `sync/path-plan.js`）。
+   为什么值得单说：谁都要问"现在这一层叫什么"（认路径的十几个文件、写路径的 path-plan），
+   而 path-plan 自己是被 require 的大户 —— 把它当"那份状态的持有者"会**成环**
+   （我第一次改 `pdf-layer.js` 就撞了这个：它 require path-plan、path-plan 又绕回它，
+     初始化时拿到半成品，8 条测试当场红）。
+   所以：**纯模块持有状态、谁都能安全地问** → `setCurrentOrder()` / `currentDirs()`。
+   它只是"这一趟的设置"，不是持久化的东西（真身是库设置里的 `layer_order`）。 */
 let CURRENT_ORDER = [...DEFAULT_LAYER_ORDER];
 
 function setCurrentOrder(orderInput) {
@@ -15403,10 +15652,10 @@ function setCurrentOrder(orderInput) {
 
 function currentOrder() { return [...CURRENT_ORDER]; }
 
-
+// 这一趟生效的目录名（每次现算，免得有人改了它手里的那份）
 function currentDirs() { return layerDirectories(CURRENT_ORDER); }
 
-
+// 「这一层现在开没开」（供老代码读；等价于原来的 save_layers，但**由顺序算出来**，不会有第二份口径）
 function saveLayersFromOrder(orderInput) {
   const order = normalizeLayerOrder(orderInput);
   return {
@@ -15420,8 +15669,8 @@ function saveLayersFromOrder(orderInput) {
 
 const DIRECTORY_PATTERN = /^(\d{2})_([^/]+?)(（冻结）)?$/;
 
-
-
+// **认一个目录是哪一层**：只看名字那半截（`03_PDF` / `01_PDF` 都认成 pdf）。
+//   这是全工程认层的唯一入口 —— 别再用 `startsWith('01_JSON')` 那种写法（她改了号就全瞎）。
 function layerFromDirectory(name) {
   const matched = DIRECTORY_PATTERN.exec(String(name || '').trim());
   if (!matched) return null;
@@ -15432,7 +15681,7 @@ function layerFromDirectory(name) {
   return null;
 }
 
-
+// 把一条库内路径的第一个目录段认成层（`03_PDF/未归类/x.pdf` → pdf）
 function layerFromPath(path) {
   const first = String(path || '').replace(/\\/g, '/').split('/').filter(Boolean)[0];
   return first ? layerFromDirectory(first) : null;
@@ -15443,15 +15692,15 @@ function withFreeze(name, frozen) {
   return frozen ? `${base}${FREEZE_SUFFIX}` : base;
 }
 
-
-
-
-
-
-
-
-
-
+// 「要动哪几个目录」：拿**这次要的顺序**跟**盘上现在有的**比。
+//   · create：这次开着、盘上还没有那个目录 → 建
+//   · rename：开着、盘上有、号变了 → 原地改名（**只换前缀**）
+//   · freeze：盘上有、这次关了 → 加「（冻结）」（**不删**）＋**按新规矩给号**（接着附件往下连）
+//   · thaw  ：盘上那个是「（冻结）」、这次又开了 → 去掉「（冻结）」、按新位置给号
+//   ⚠️ 盘上有什么，**优先用调用方给的真名单**（`existing`，顶层目录名数组）——
+//     因为"冻结"这件事只有看了真盘才知道（关了的那层不在顺序里，算不出来）。
+//     没给名单时才退回"按上一次的顺序推"（老行为，够用但不知道冻结）。
+//   ⚠️ 这里只算"应该动什么"，**不读盘**；真盘上是不是那个名字，执行的时候再核，核不上就如实报。
 function planLayerLayout({ fromOrder, toOrder, existing = null, attachmentsWanted = true } = {}) {
   const to = layerDirectories(toOrder);
   const nextOrder = normalizeLayerOrder(toOrder);
@@ -15463,8 +15712,8 @@ function planLayerLayout({ fromOrder, toOrder, existing = null, attachmentsWante
     found[info.layer] = { directory: info.directory, frozen: info.frozen };
   }
   const wantedFor = (key) => (key === 'attachments' ? attachmentsWanted !== false : nextOrder.includes(key));
-  
-
+  /* ⚠️ 2026-10-01（她定的）：**这次会关着、而且盘上真有的那几层**，名字由 `frozenLayerDirectories` 算号
+     —— 号接着附件往下连（不许再撞号）。盘上没有的层不参与（它连目录都没有）。 */
   const willBeFrozen = Object.keys(found).filter((key) => !wantedFor(key));
   const frozenDirs = frozenLayerDirectories({ order: nextOrder, frozen: willBeFrozen, attachmentsWanted });
   const create = [];
@@ -15475,7 +15724,7 @@ function planLayerLayout({ fromOrder, toOrder, existing = null, attachmentsWante
     const wanted = wantedFor(key);
     const here = found[key] || null;
     if (!wanted) {
-      
+      // 关着：盘上有 → 名字按"冻结的号"来；还没加后缀就 freeze，号变了就 rename
       if (!here) continue;
       const wantedName = frozenDirs[key] || withFreeze(here.directory, true);
       if (!here.frozen) freeze.push({ layer: key, from: here.directory, to: wantedName });
@@ -15490,7 +15739,7 @@ function planLayerLayout({ fromOrder, toOrder, existing = null, attachmentsWante
   return { to, create, rename, freeze, thaw };
 }
 
-
+// 给她看的人话（一条一条说清"要动什么"）。**没东西要动就明说没事**。
 function layerLayoutText(plan = {}) {
   const create = plan.create || [];
   const rename = plan.rename || [];
@@ -15505,7 +15754,7 @@ function layerLayoutText(plan = {}) {
   return `${parts.join(' · ')}。`;
 }
 
-
+// 每一层在列表里该怎么显示（界面那一行要用：号 + 开没开 + 名字）
 function layerRows(orderInput) {
   const { order, numbers, attachments } = layerNumbering(orderInput);
   return {
@@ -15659,55 +15908,55 @@ module.exports = { reconcileLibrary, GENERATED, isGeneratedName, normalizePath }
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// library-structure.js — 「这个库的主轴是哪一条」（2026-09-18 她拍板要的**设置项**）
+//
+// 她的口径（原话意思）：「我们现在是**把项目放进二级文件夹、把自命名摆在外面**。
+//   可有人是**以项目为主**的 —— 是不是可以有一个功能，把这个二级目录转过来？
+//   **这东西得在设置里做，让人自己选**。」她还说：「**有这两个轴不代表要把我的这个翻过来**，
+//   我只是说**提供一种选项**而已。」
+//
+// 所以：
+//   · `classification`（**默认**）= 自命名分类在外、项目收进 `10_项目` —— **现状，不选就一个字不变**。
+//   · `project` = 项目在外、没项目的收进 `10_自命名`（**自命名那一层一直都有**）。
+//     ⚠️ 2026-10-01 更正（**这条更正很重要，别再照老写法抄**）：这里原来还写着
+//       「**不留副本**（以项目为主就不需要自命名）」—— **那句话是我记错的**。
+//       她当天亲口否掉：「**我没有这么说过吧，我当时说的是分层**，明白吗？
+//       以项目为主，**你可以有自命名，也可以没有**……**这个自命名是一直都要有的**」。
+//     → 两点结论：① "轴"讲的是**分层**（哪一层摆在外面），**不是"要不要留副本"**；
+//       ② **"选了项目轴就别铺 `10_项目/<项目名>/…` 那些副本"这件事没有依据 → 不做**，副本照旧。
+//
+// 判据本身在 `sync/path-plan.js`（**只有那一处**）；这个模块只管"她选的是哪一条"这件事：
+//   读、写、校验。**读不出来/写坏了都当默认**（宁可当成"她没选过"，也绝不让面板打不开）。
 
 const { META_STRUCTURE_PATH } = require('../storage/meta-paths');
 const { AXIS_CLASSIFICATION, AXIS_PROJECT, normalizeAxis } = require('../sync/path-plan');
-
+// 「层 ↔ 目录名」只有一处说了算（她 2026-09-30 §V5：号 = 排在第几位，附件 = 最大号 + 1）
 const {
   DEFAULT_LAYER_ORDER, normalizeLayerOrder, saveLayersFromOrder, layerDirectories, layerNumbering, layerRows,
 } = require('./layer-numbering');
 
 const STRUCTURE_SCHEMA_VERSION = '1.0';
 
-
-
-
-
-
-
-
+/* ⚠️ 2026-09-29（她定的，施工单第 7 批）：「**存哪几层**」= 库级能力开关。
+   她讲清的层级（跟"保存附件"同一条规矩）：
+     · **设置里勾了哪几层** = 「我允许插件存这些东西」（开一次、长期生效）；
+     · **导出弹窗里勾哪几层** = 「这一次要哪些」—— 两件事，互不代表。
+   ⚠️ 默认 = **现在的行为**：原始/JSON/Markdown/PDF 开着、Word 关着（Word 从来就没存过）。
+      **不许因为加了这个开关就偷偷改掉谁的行为。**
+   ⚠️ `raw` 永远是 true、也不在设置里摆开关 —— 那四层都是从它一步步推出来的（原型小字里就是这么写的）。 */
 const DEFAULT_SAVE_LAYERS = Object.freeze({ raw: true, json: true, markdown: true, word: false, pdf: true });
 const SAVE_LAYER_KINDS = Object.freeze(['json', 'markdown', 'word', 'pdf']);
 
-
-
-
-
-
-
-
+/* ⚠️ 2026-09-30（她定的，见《已冻结的决定》§V5）：**「存哪几层」现在是一份"有序清单"。**
+   她的规矩：**号 = 排在第几位**（点第一个就是 01），**原始永远是 00**，**附件 = 最大号 + 1**，
+   改了顺序盘上的目录就原地改名，没启用的加「（冻结）」，号连号。
+   → 所以这一份设置改了形状：**以 `layer_order`（她排的顺序）为准**，
+     `save_layers`（开没开）**由顺序算出来**（`saveLayersFromOrder`）—— 不许留两份口径。
+   ⚠️ 默认顺序 = **现在的样子**（json / markdown / pdf）：2.9.85 的库按它算出来的号一模一样，
+     升级上来一个字节都不用动。 */
 function normalizeOrder(value = null, legacySaveLayers = null) {
   if (Array.isArray(value)) return normalizeLayerOrder(value);
-  
+  // 老库只有 `save_layers`（没有 `layer_order`）→ 按默认顺序把它翻译成一份顺序，别把谁的东西关掉。
   if (legacySaveLayers && typeof legacySaveLayers === 'object') {
     const kept = DEFAULT_LAYER_ORDER.filter((key) => legacySaveLayers[key] !== false);
     return [...kept];
@@ -15718,9 +15967,9 @@ function normalizeOrder(value = null, legacySaveLayers = null) {
 function normalizeSaveLayers(value = null) {
   const base = DEFAULT_SAVE_LAYERS;
   const source = value && typeof value === 'object' ? value : {};
-  const out = { raw: true };                       
+  const out = { raw: true };                       // 原始层永远是 true，不接受关
   for (const kind of SAVE_LAYER_KINDS) {
-    
+    // 缺字段 / 不是布尔 → 用默认（只有明确 false 才算关，跟 save_attachments 同一条规矩）
     out[kind] = source[kind] === false ? false : (source[kind] === true ? true : base[kind]);
   }
   return out;
@@ -15728,16 +15977,16 @@ function normalizeSaveLayers(value = null) {
 
 function defaultStructure() {
   return { schema_version: STRUCTURE_SCHEMA_VERSION, axis: AXIS_CLASSIFICATION, changed_at: null, migrated_at: null, migration: null,
-    
-
-
-
-
-
-
-
+    /* ⚠️ 2026-09-29（她定的，施工单第 5 批）：「这个库要不要保存附件」= **能力开关**。
+       她讲清的层级：
+         · **设置里勾"保存附件"** = 「我允许插件存这种东西」（开一次、长期生效）；
+         · **导出弹窗里勾不勾附件** = 「这一次要不要附件」—— 两件事，互不代表。
+       它管着**三处**什么时候出现（她原话）：待处理里的「重新检查附件」、管理的「附件」那一格、
+       以及「平台拿不到的附件」那几件 —— **没开就整块不出现**（不是灰掉）。
+       ⚠️ 默认 **true**：2.9.85 的库本来就有附件、现在的行为也是存，**不许偷偷改掉谁的行为**；
+          只有**明确写成 false** 才算关（读不出来/读坏了都当默认 —— 跟本文件其他字段一个规矩）。 */
     save_attachments: true,
-    
+    // 「存哪几层」**按顺序存**（§V5）：号 = 排在第几位；`save_layers` 由它算出来，不留第二份口径
     layer_order: [...DEFAULT_LAYER_ORDER],
     save_layers: saveLayersFromOrder(DEFAULT_LAYER_ORDER) };
 }
@@ -15745,22 +15994,20 @@ function defaultStructure() {
 function normalizeStructure(value = null) {
   const base = defaultStructure();
   if (!value || typeof value !== 'object') return base;
-  
-  
-  
-  
-  
-  
+  // [REV-2026-10-08] 用户定（准绳 8）：「**轴身份只有一个来源**」—— 就是下面这个 `axis`。
+  //   原来还分两份（`axis` = 已生效 / `pending_axis` = 正在搬的目标，2026-09-19 修审计 F16 的第三半）：
+  //   那一套的代价是"半截状态机"（搬到一半的记录会被当成身份），所以**整条删掉** ——
+  //   换轴期间的进度改由 `axis-flip` 的轴开关标记表达（开始前写、全部走完删、下次接着收尾）。
   return {
     schema_version: STRUCTURE_SCHEMA_VERSION,
-    axis: normalizeAxis(value.axis),                       
+    axis: normalizeAxis(value.axis),                       // 认不出来一律回到默认（不猜）
     changed_at: value.changed_at || null,
-    
+    // "搬完了没有"的记号：换轴要搬全库，中途关页面得能从这儿接着跑
     migrated_at: value.migrated_at || null,
     migration: value.migration && typeof value.migration === 'object' ? value.migration : null,
-    
+    // 「要保存附件吗」：**只有明确 false 才是关**（缺字段/真值不合法/读坏了都当开着）
     save_attachments: value.save_attachments === false ? false : true,
-    
+    // 「存哪几层」（第 7 批 → 2026-09-30 第 §V5 版）：**以顺序为准**；`save_layers` 从它算出来
     layer_order: normalizeOrder(value.layer_order, value.save_layers),
     save_layers: saveLayersFromOrder(normalizeOrder(value.layer_order, value.save_layers)),
   };
@@ -15772,7 +16019,7 @@ async function readLibraryStructure({ io, path = META_STRUCTURE_PATH } = {}) {
     const bytes = await io.read(path);
     const text = typeof bytes === 'string' ? bytes : new TextDecoder().decode(bytes);
     return normalizeStructure(JSON.parse(text));
-  } catch { return defaultStructure(); }          
+  } catch { return defaultStructure(); }          // 没有 / 坏了 → 当默认（她没选过）
 }
 
 async function writeLibraryStructure({ io, structure = {}, path = META_STRUCTURE_PATH, now = () => new Date().toISOString() } = {}) {
@@ -15783,11 +16030,10 @@ async function writeLibraryStructure({ io, structure = {}, path = META_STRUCTURE
   return next;
 }
 
-
-
-
-
-
+// 这次"选的主轴"跟库里现在的记法一样吗？
+//   [REV-2026-10-08] 只剩两件事（`mode:'resume'` 随 `pending_axis` 一起删掉，准绳 8）：
+//     · 记录里已经是这条轴 → 真的不用动（`unchanged`）；
+//     · 记录里是另一条轴 → 正常换（`change`）。
 function axisChangeNeeded(current = null, nextAxis = AXIS_CLASSIFICATION) {
   const structure = normalizeStructure(current);
   const to = normalizeAxis(nextAxis);
@@ -15795,9 +16041,9 @@ function axisChangeNeeded(current = null, nextAxis = AXIS_CLASSIFICATION) {
   return { needed: false, mode: 'unchanged', from: structure.axis, to };
 }
 
-
-
-
+// 「这个库现在**实际**按哪条轴算路径」：
+//   [REV-2026-10-08] 用户定（准绳 8）：**只认 `axis`** —— `pending_axis` 的优先级整条删掉。
+//   换轴期间靠 `axis-flip` 的轴开关标记接着收尾，不再让"半截状态"冒充身份。
 function effectiveAxis(structure = null) {
   const value = normalizeStructure(structure);
   return value.axis;
@@ -15830,32 +16076,32 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+// library-takeover.js — 「接手」：把 2.9.85 用户的库接进 3.0，**不搬、不删任何文件**
+//
+// 为什么和"升级"是两件事（真机只读探针 2026-09-11 实测）：
+//   真实用户当年那次"编号排布升级"是 **2.9.85 自己帮他做的**，所以他库里已经有
+//   `numbered-v1 / complete:true` 的回执（真机样例：ChatGPT新）。
+//   → 布局本来就合规，不需要升级；缺的是"3.0 不认得这是自己的库"。
+//   旧行为（死胡同）：判定 upgrade_required（不能用）+ 体检说"不需要升级"→ 用户卡死。
+//   新行为：判"需要接手" → 读他的账本/规则/删除记录进 3.0 自己的账本 → 库变成 current。
+//
+// 三条硬规矩：
+//   1) 只读源数据、只在 90_工程文件/.ai-chat-flow/ 下新增；**不搬、不删、不改**他的对话文件。
+//   2) 没接过来的东西（如 folder-state）必须**如实列出来**，不许装作全接完了。
+//   3) 账本形状要认 2.9.85 的**数组**（真机就是数组），不是只认对象。
 
 const upgrade = require('./library-upgrade');
 const run = require('./library-upgrade-run');
-const takeoverPaths = require('./library-upgrade'); 
+const takeoverPaths = require('./library-upgrade'); // 复用它对 2.9.85 目录布局的知识
 const { plannedMappings, buildV2Index, migrateKeyedObjectKeys, readJsonOptional } = require('../identity/index-migration');
 const { createLibraryManifest, validateLibraryManifest } = require('../version-center');
 const { readRules, writeRules, normalizeRulesState } = require('../management/rules');
 const { writeFolderState } = require('../management/local-audit');
-const rulesGuard = require('./takeover-rules-guard');   
+const rulesGuard = require('./takeover-rules-guard');   // 「分类规则保护」（2026-09-29 补 2.9.85 的缺口）
 const { META_INDEX_PATH, META_LIBRARY_MANIFEST_PATH, META_RULES_PATH, META_DELETED_PATH, META_FOLDER_STATE_PATH, META_ROOT } = require('../storage/meta-paths');
 
-
-const LEDGER_285 = takeoverPaths.PUBLIC_INDEX_PATH;                                  
+// 2.9.85 的状态都住在这里（与 library-upgrade.js 的常量同源）
+const LEDGER_285 = takeoverPaths.PUBLIC_INDEX_PATH;                                  // 90_工程文件/conversation-index.json
 const RULES_285 = `${takeoverPaths.INTERNAL_STATE_ROOT}/classification-rules.json`;
 const DELETED_285 = `${takeoverPaths.INTERNAL_STATE_ROOT}/deleted-conversations.json`;
 const FOLDER_STATE_285 = `${takeoverPaths.INTERNAL_STATE_ROOT}/folder-state.json`;
@@ -15864,7 +16110,7 @@ const LAYOUT_VERSION = upgrade.LIBRARY_LAYOUT_VERSION;
 function decodeJson(bytes) { return JSON.parse(new TextDecoder().decode(bytes)); }
 
 function conversationsOf(index) {
-  
+  // 2.9.85 是数组；保险起见对象也要认
   const raw = index?.conversations;
   if (Array.isArray(raw)) return raw;
   if (raw && typeof raw === 'object') return Object.values(raw);
@@ -15875,7 +16121,7 @@ async function readJsonSafe(io, path) {
   try { return decodeJson(await io.read(path)); } catch { return null; }
 }
 
-
+// 这个库要不要"接手"？
 async function inspectTakeover({ io, sourceName = '' } = {}) {
   if (!io) throw new Error('inspectTakeover 需要 io');
   const probe = await upgrade.probeLibraryUpgrade(io);
@@ -15883,16 +16129,16 @@ async function inspectTakeover({ io, sourceName = '' } = {}) {
     return { needed: false, reason: 'not_a_plugin_library', conversation_count: 0, message: '这个文件夹不像插件建的资料库。' };
   }
 
-  
+  // 已经有 3.0 的 manifest = 已经接手过（或本来就是 3.0 建的）
   const manifest = await readJsonSafe(io, META_LIBRARY_MANIFEST_PATH);
   if (manifest && validateLibraryManifest(manifest).ok) {
     return { needed: false, reason: 'already_adopted', conversation_count: probe.conversationCount, message: '这个资料库已经由 3.0 接管。' };
   }
 
   const receipt = probe.receipt;
-  
-  
-  
+  // 判据不能只看"有没有回执"：真机有个库（katex公式修改）是 2.9.85 **直接用规范排布建的**，
+  // 从没写过 2.9.81 升级回执，但文件本来就都在正确位置 —— 按回执判会误报"要升级、要搬 1293 件"。
+  // 正确的判据是**实际有多少文件需要换位置**：为 0 就该接手（一个文件都不用动）。
   const assets = await run.collectProvenManagedAssets(io, probe.index).catch(() => []);
   const movableAssetCount = assets.filter((asset) => asset.target_path !== asset.source_path).length;
   const receiptComplete = Boolean(receipt?.complete === true && receipt?.library_layout_version === LAYOUT_VERSION);
@@ -15929,7 +16175,7 @@ async function inspectTakeover({ io, sourceName = '' } = {}) {
   };
 }
 
-
+// 真接手：读进 3.0 的账本与状态；不搬不删
 async function runTakeover({
   io,
   sourceName = '',
@@ -15951,20 +16197,20 @@ async function runTakeover({
   const written = [];
   const notImported = [];
 
-  
+  // ① 原生 ID → 3.0 的 uid（复用已有的转换器，不另写一套）
   const mappings = plannedMappings({ conversations }, sourceScope || { platform: 'chatgpt', account_scope: null, workspace_scope: null, completeness: 'unknown' });
   const index = buildV2Index({ conversations, updated_at: sourceLedger?.updated_at || null }, mappings);
   await io.write(META_INDEX_PATH, `${JSON.stringify(index, null, 2)}\n`);
   written.push(META_INDEX_PATH);
 
-  
+  // ② 分类规则（含"人工指定分类"要换成 uid 键，不然规则会失效）
   const legacyRules = await readJsonSafe(io, RULES_285);
   if (legacyRules) {
     const current = await readRules(io).catch(() => null);
-    
-    
-    
-    
+    // 「她已经有一份生效的规则」= 四样里任意一样。
+    // ⚠️ 第 4 样（`ignored_title_formats`）原本漏着 —— 照姊妹实现 `runtime/chatgpt-migration.js`
+    //    的 `migrateLegacyRules`（L146）补齐：那边数的一直是四样。漏了它的后果是
+    //    "她只配过忽略的标题格式"时会被判成没有规则 → 而 `writeRules` 是**整份覆盖** → 那一样被无声丢掉。
     const hasCurrent = current && (
       (current.rules || []).length
       || Object.keys(current.conversation_overrides || {}).length
@@ -15980,10 +16226,10 @@ async function runTakeover({
       await writeRules(io, migrated, { expectedRevision: current?.revision });
       written.push(META_RULES_PATH);
     } else {
-      
-      
-      
-      
+      // ⚠️ 你已经有一份生效的分类规则 → **绝不覆盖它**（这条判据 2.9.85 也是这个：
+      //    `isUserManagedConfigTarget2984` 保护的只有分类规则这一个文件）。
+      //    但只"跳过"是不够的 —— 旧库那份会被**无声无息地丢掉**：没备份、没留痕、事后想挑都没有入口。
+      //    所以这里补上 2.9.85 的后半截：**备份旧库那份 + 记一条待你决定**（「分类规则保护」）。
       const guard = await rulesGuard.guardRulesTakeover({
         io, current, legacyRules, legacyRulesPath: RULES_285, now,
       });
@@ -15995,7 +16241,7 @@ async function runTakeover({
     }
   }
 
-  
+  // ③ 删除记录（不接的话，用户删过的对话会看起来"复活"）
   const legacyDeleted = await readJsonSafe(io, DELETED_285);
   if (legacyDeleted && legacyDeleted.deleted && typeof legacyDeleted.deleted === 'object') {
     const next = { ...legacyDeleted, deleted: migrateKeyedObjectKeys(legacyDeleted.deleted, mappings) };
@@ -16003,17 +16249,17 @@ async function runTakeover({
     written.push(META_DELETED_PATH);
   }
 
-  
-  
+  // ④ 文件夹登记（folder-state）：两边形状兼容（2.9.85 多个 baseline_at，3.0 只取 json/markdown）。
+  // 不接的后果：3.0 会把他已经登记过的老目录当成"新目录"再问一遍。
   const legacyFolderState = await readJsonSafe(io, FOLDER_STATE_285);
   if (legacyFolderState && legacyFolderState.folders && Object.keys(legacyFolderState.folders).length) {
     await writeFolderState(io, legacyFolderState, now);
     written.push(META_FOLDER_STATE_PATH);
   }
 
-  
-  
-  
+  // ⑤ 最后才写 manifest：写下去这一刻起，这个库才算 3.0 的 current 库。
+  // 注意 migration_state 必须是 complete：createLibraryManifest 传了 migratedFrom 会默认写成
+  // 'pending'，那会让这个库被判成 current_migrating（= 还在迁移中，不给用）——接手是一次做完的事。
   const manifest = {
     ...createLibraryManifest({ createdAt: now() }),
     migrated_from: '2.9.85-numbered-v1',
@@ -16056,26 +16302,26 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// library-upgrade-run.js — 继承 2.9.85「资料库升级子系统」第 2 步：真正去搬的执行层
+//
+// 2.9.85 原文对应：
+//   mapLegacyLibraryPath299     → mapLegacyLibraryPath
+//   addManagedAsset281          → collectProvenManagedAssets
+//   copyManagedAssetManifest281 → copyManagedAssets
+//   libraryFingerprint281       → libraryFingerprint
+//   ensureNumberedStructure281  → （故意不做：3.0 的 io 没有建目录能力，目录随写文件自动长出）
+//   runNewDirectoryUpgrade281   → runNewDirectoryUpgrade
+//
+// 三条硬规矩（2.9.85 的原文语义，本文件必须守住）：
+//   1) 「升到新目录」：源库**只读**——全程不写、不删源库任何文件；搬不过去也不删原件。
+//   2) 只搬**能证明是插件创建的**资产：清单只来自「账本记过的路径」+ 固定的插件状态文件；
+//      绝不遍历目录去扫，所以用户自己放的文件不可能被卷进来。
+//   3) 不算完成就不许说完成：搬运有失败 / 迁移后校验不过 → 不写回执，只留 staging 供续跑。
+//
+// 与 2.9.85 的差异（都是刻意的，写在这里防止以后被当成 bug）：
+//   - libraryFingerprint：2.9.85 用自带 sha256；这里优先 crypto.subtle 的 SHA-256，
+//     环境没有时退回 FNV-1a。用途只是"判断是不是同一个源库"，不是安全哈希。
+//   - 3.0 独有老目录名（对话附件/附件/文件库）也纳入映射（2.9.85 没有这些）。
 
 const upgrade = require('./library-upgrade');
 
@@ -16099,9 +16345,9 @@ const {
   writeUpgradeStaging,
 } = upgrade;
 
-
-
-
+/* ⚠️ 2026-09-30（她定的 §V5）：这五个层目录名**只在一处定义**（`layer-numbering`）——
+   这里不再各写一份字面量。默认 = 现在的样子（`00_原始 / 01_JSON / 02_Markdown / 03_PDF / 04_附件`），
+   所以 2.9.85 的库、现有测试一个都不变；等她真去排号了，名字从那一处跟着走。 */
 const { DEFAULT_LAYER_DIRECTORIES, currentDirs: currentLayerDirs } = require('./layer-numbering');
 const RAW_ROOT = DEFAULT_LAYER_DIRECTORIES.raw;
 const JSON_ROOT = DEFAULT_LAYER_DIRECTORIES.json;
@@ -16121,14 +16367,14 @@ function joinPath(...parts) {
     .join('/').replace(/\/{2,}/g, '/');
 }
 
-
-
-
-
-
-
-
-
+// ── 老路径 → 规范路径（2.9.85 mapLegacyLibraryPath299 的沿用 + 3.0 补充）──
+// 认不出来的一律原样返回：宁可不动，也绝不猜着搬用户的东西。
+/* ⚠️ 2026-10-01（§V5 收尾）：**新名字要跟着她排出来的号走**。
+   上面那几个 _ROOT 常量是**默认目录名**（给"什么都不改"的老库用，也是导出去给别处用的形状）；
+   而"接过来的新库"里该叫什么，取决于她在设置里排的号（比如四层全开 → 附件是 05_附件）。
+   → 这个函数里一律用**这一趟生效的**那一份（默认顺序下跟默认值一模一样，老库/老测试不受影响）。
+   ⚠️ 名字叫 layerRootsNow（别叫 currentRoots）—— 这个函数体里本来就有一个 `currentRoots` 列表，
+      重名会变成 TDZ 报错（"Cannot access before initialization"，我当场踩过一次）。 */
 function layerRootsNow() {
   const dirs = currentLayerDirs();
   return {
@@ -16144,9 +16390,9 @@ function mapLegacyLibraryPath(value) {
   if (!path) return '';
   const rootsNow = layerRootsNow();
 
-  
-  
-  
+  // ⚠️ 这个清单是"**已经是规范名字**就直接原样返回"。
+  //   两套都要收：**这一趟生效的**（她排过号之后的名字）+ **默认的**（还没排过号 / 盘上还是老名字——
+  //   那时候原样返回也是对的）。两套在默认顺序下是同一批名字，不会重复。
   const currentRoots = [
     rootsNow.raw, rootsNow.json, rootsNow.markdown, rootsNow.pdf, rootsNow.attachments,
     RAW_ROOT, JSON_ROOT, MARKDOWN_ROOT, PDF_ROOT, ATTACHMENT_VIEW_ROOT,
@@ -16154,7 +16400,7 @@ function mapLegacyLibraryPath(value) {
   ];
   if (currentRoots.some((root) => path === root || path.startsWith(`${root}/`))) return path;
 
-  
+  // 库根杂物 → 90_工程文件（账本搬家与目录升级同一套机制）
   if (path === 'conversation-index.json') return PUBLIC_INDEX_PATH;
   if (path === 'timeline.json') return TIMELINE_PATH;
   if (path === '提取历史' || path.startsWith('提取历史/')) return joinPath(EXTRACTION_HISTORY_ROOT, path.slice('提取历史'.length));
@@ -16162,16 +16408,16 @@ function mapLegacyLibraryPath(value) {
   if (path === '任务检查点' || path.startsWith('任务检查点/')) return joinPath(ENGINEERING_ROOT, '任务检查点', path.slice('任务检查点'.length));
   if (path === '对象追踪' || path.startsWith('对象追踪/')) return joinPath(ENGINEERING_ROOT, '对象追踪', path.slice('对象追踪'.length));
 
-  
+  // 3.0 的账本目录：整目录搬进 90_工程文件（保留自己的名字，避免与 2.9.85 的 内部状态/index.json 撞名）
   if (path === MODERN_META_DIR || path.startsWith(`${MODERN_META_DIR}/`)) {
     return joinPath(ENGINEERING_ROOT, MODERN_META_DIR, path.slice(MODERN_META_DIR.length));
   }
-  
+  // 2.9.85 的老账本目录 → 内部状态（沿用它的原文映射）
   if (path === LEGACY_META_DIR || path.startsWith(`${LEGACY_META_DIR}/`)) {
     return joinPath(INTERNAL_STATE_ROOT, path.slice(LEGACY_META_DIR.length));
   }
 
-  
+  // 3.0 独有：附件视图与文件库的老名字
   if (path === '对话附件' || path.startsWith('对话附件/')) return joinPath(rootsNow.attachments, path.slice('对话附件'.length));
   if (path === '附件' || path.startsWith('附件/')) return joinPath(rootsNow.attachments, path.slice('附件'.length));
   if (path === '文件库' || path.startsWith('文件库/')) return joinPath(LIBRARY_ROOT, path.slice('文件库'.length));
@@ -16179,7 +16425,7 @@ function mapLegacyLibraryPath(value) {
   const rootMap = new Map([['原始数据', rootsNow.raw], ['JSON', rootsNow.json], ['Markdown', rootsNow.markdown], ['PDF', rootsNow.pdf]]);
   const parts = path.split('/').filter(Boolean);
 
-  
+  // 项目/<项目名>/<格式>/…
   if (parts[0] === '项目' && parts.length >= 2) {
     const projectName = parts[1];
     const format = rootMap.get(parts[2]) || parts[2];
@@ -16207,7 +16453,7 @@ function targetPathFor(sourcePath) {
   return mapLegacyLibraryPath(sourcePath) || normalizePath(sourcePath);
 }
 
-
+// ── 源库身份指纹（判断"是不是上次那个源库"，不是安全哈希）──
 const FNV_OFFSET = 0xcbf29ce484222325n;
 const FNV_PRIME = 0x100000001b3n;
 const FNV_MASK = 0xffffffffffffffffn;
@@ -16222,9 +16468,9 @@ function fnv1aHex(text) {
 }
 
 async function libraryFingerprint(index, sourceName = '') {
-  
-  
-  
+  // 必须按**对话 ID** 算：2.9.85 的账本 conversations 是数组，
+  // 按 Object.keys 会拿到 "0"/"1"/… 下标 —— 那样两个对话完全不同的库会算出同一个指纹，
+  // 续跑判断就会把别人的进度当成自己的（真机已核实 2.9.85 就是数组形状）。
   const ids = upgrade.conversationIdsFromIndex(index).slice().sort();
   const material = JSON.stringify({
     root_name: String(sourceName || ''),
@@ -16242,16 +16488,16 @@ async function libraryFingerprint(index, sourceName = '') {
   return fnv1aHex(material);
 }
 
+// ── 目标目录的规范结构：**不预建空目录** ──
+// 2.9.85 当年用真实的"建目录"接口预先铺好编号目录；3.0 的浏览器 io 没有这个能力
+// （只有 read/write/remove/exists/stat/listPaths），而写文件时父目录会被自动建出来。
+// 所以这里**故意不做任何事**：目录等真有文件时自然长出来。
+// 用户 2026-09-11 也确认了这个方向（只存对话就不该出现附件目录）。
+// 之前那段"调 io.mkdir"的代码在真机上是空转（假动作），已删除，不留死代码。
 
-
-
-
-
-
-
-
-
-
+// ── 只收"能证明是插件的"资产 ──
+// 来源只有两个：① 账本里记过的路径；② 一份固定的插件状态文件白名单。
+// 绝不 listPaths 扫全库——这是"用户文件不可能被卷走"的结构性保证。
 function pluginStatePaths() {
   return [
     PUBLIC_INDEX_PATH,
@@ -16296,11 +16542,11 @@ function conversationAssetPathsFromEntry(entry) {
   push(entry?.json_path);
   push(entry?.markdown_path);
   push(entry?.pdf_path);
-  push(entry?.word_path);   
+  push(entry?.word_path);   // ⚠️ 2026-10-01：Word 那一层也要跟着搬（升到新目录时别把它落下）
   push(entry?.paths?.word);
   for (const view of Array.isArray(entry?.view_paths) ? entry.view_paths : []) push(view);
   for (const view of Array.isArray(entry?.project_views) ? entry.project_views : []) push(view?.path);
-  
+  // PDF 是可重建视图：账本没记时按 markdown 同伴推出来
   const markdown = normalizePath(entry?.markdown_path);
   if (markdown.toLowerCase().endsWith('.md')) push(markdown.replace(/\.md$/i, '.pdf'));
   return paths;
@@ -16335,7 +16581,7 @@ async function collectProvenManagedAssets(io, index, { extraPaths = [] } = {}) {
   return [...found.values()].sort((a, b) => a.source_path.localeCompare(b.source_path));
 }
 
-
+// ── 复制引擎：读源 → 写目标 → 回读校验 ──
 function sameBytes(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
@@ -16386,7 +16632,7 @@ async function copyManagedAssets({ assets = [], sourceIo, targetIo, onProgress =
   };
 }
 
-
+// ── 「升到新目录」编排（2.9.85 runNewDirectoryUpgrade281）──
 async function runNewDirectoryUpgrade({
   sourceIo,
   targetIo,
@@ -16432,7 +16678,7 @@ async function runNewDirectoryUpgrade({
     throw error;
   }
 
-  
+  // 不预建空目录：目录会在写文件时自动长出来（见文件上方的说明）
 
   const startedAt = now();
   const staging = resumable
@@ -16444,10 +16690,10 @@ async function runNewDirectoryUpgrade({
 
   const targetProbe = await probeLibraryUpgrade(targetIo);
   const validation = validateMigratedLibrary(sourceIndex, targetProbe.index);
-  
-  
+  // 账本必须真的落到规范位置（否则不算搬完）。
+  // 不加这道检查会被 probe 的"老位置兜底"掩盖：账本搬失败但仍留在库根时，探针照样找得到它。
   const ledger = await ledgerLanding({ targetIo, ledgerPath: probe.indexPath });
-  
+  // 附件本体（20_文件库）不在搬迁清单里（沿用 2.9.85），但必须如实告诉用户"它们没跟过来"
   const attachmentBodiesPresent = await libraryHasAttachmentBodies(sourceIo);
 
   const finishedAt = completedAt || now();
@@ -16522,10 +16768,10 @@ async function runNewDirectoryUpgrade({
   };
 }
 
-
-
-
-
+// ── 「原地升级」编排（2.9.85 runInPlaceUpgrade281）──
+// 与「升到新目录」最大的不同：这里**会删掉搬成功的旧位置文件**（否则同一份内容留两套）。
+// 所以规则更严：只有回读校验通过、目标位置确实有了这份内容，才允许删原件。
+// 发布件原文的底线："未验证成功的旧资产没有删除。"
 async function runInPlaceUpgrade({
   io,
   mode,
@@ -16553,7 +16799,7 @@ async function runInPlaceUpgrade({
     throw error;
   }
 
-  
+  // 不预建空目录：目录会在写文件时自动长出来（见文件上方的说明）
 
   const startedAt = now();
   const priorStaging = await readUpgradeStaging(io);
@@ -16567,8 +16813,8 @@ async function runInPlaceUpgrade({
 
   const targetProbe = await probeLibraryUpgrade(io);
   const validation = validateMigratedLibrary(sourceIndex, targetProbe.index);
-  
-  
+  // 账本必须真的落到规范位置——否则不算搬完
+  // （不加这道检查会被 probe 的"老位置兜底"掩盖：账本搬失败但还在库根时，探针照样找得到它）
   const ledger = await ledgerLanding({ targetIo: io, ledgerPath: probe.indexPath });
   const attachmentBodiesPresent = await libraryHasAttachmentBodies(io);
 
@@ -16647,7 +16893,7 @@ async function runInPlaceUpgrade({
   };
 }
 
-
+// 原地搬运：已经在规范位置的一律不动；老位置→编号位置，校验通过才删原件。
 async function copyManagedAssetsInPlace({ assets = [], io, onProgress = () => {} } = {}) {
   if (!io) throw new Error('copyManagedAssetsInPlace 需要 io');
   let verified = 0;
@@ -16662,7 +16908,7 @@ async function copyManagedAssetsInPlace({ assets = [], io, onProgress = () => {}
     const targetPath = normalizePath(asset.target_path) || sourcePath;
     onProgress({ phase: 'in-place', position: i + 1, total: assets.length, source_path: sourcePath, target_path: targetPath });
 
-    
+    // ① 已经在规范位置：绝不碰（否则会"把自己复制到自己身上再删掉"）
     if (sourcePath === targetPath) {
       verified += 1;
       records.push({ source_path: sourcePath, target_path: targetPath, status: 'already-in-place' });
@@ -16672,7 +16918,7 @@ async function copyManagedAssetsInPlace({ assets = [], io, onProgress = () => {}
     try {
       const bytes = await io.read(sourcePath);
 
-      
+      // ② 目标位置已有东西：同内容 = 重复件（安全）；不同内容 = 冲突（不许覆盖）
       const targetExists = await io.exists(targetPath);
       if (targetExists) {
         const existing = await io.read(targetPath);
@@ -16681,7 +16927,7 @@ async function copyManagedAssetsInPlace({ assets = [], io, onProgress = () => {}
           records.push({ source_path: sourcePath, target_path: targetPath, status: 'conflict', reason: 'target_exists_with_different_content' });
           continue;
         }
-        
+        // 同内容：目标已经有一份了，老位置这份可以直接清掉
         await io.remove(sourcePath);
         verified += 1;
         moved += 1;
@@ -16689,13 +16935,13 @@ async function copyManagedAssetsInPlace({ assets = [], io, onProgress = () => {}
         continue;
       }
 
-      
+      // ③ 正常搬运：复制 → 回读校验 → 通过才删原件
       await io.write(targetPath, bytes);
       const readBack = await io.read(targetPath);
       if (!sameBytes(bytes, readBack)) {
         failed += 1;
         records.push({ source_path: sourcePath, target_path: targetPath, status: 'failed', reason: 'readback_mismatch' });
-        continue; 
+        continue; // 原件保留
       }
       await io.remove(sourcePath);
       verified += 1;
@@ -16724,10 +16970,10 @@ async function copyManagedAssetsInPlace({ assets = [], io, onProgress = () => {}
   };
 }
 
-
-
-
-
+// 账本有没有真的落到规范位置？
+// 为什么需要单独一道检查：probeLibraryUpgrade 为了兼容老库会"兜底"认老位置的账本，
+// 所以"探针还能找到账本"并不等于"账本已经搬到规范位置"。
+// 另外只判断"文件在不在"也不够：写坏了但路径对了同样会造成假完成，所以还要能读出 conversations。
 async function readLedgerIndex(io, path) {
   try {
     const value = JSON.parse(new TextDecoder().decode(await io.read(path)));
@@ -16754,7 +17000,7 @@ async function ledgerLanding({ targetIo, ledgerPath }) {
   };
 }
 
-
+// 这个库里到底有没有附件本体？（只需如实告知，插件不搬大文件）
 async function libraryHasAttachmentBodies(io) {
   try {
     const paths = await io.listPaths();
@@ -16804,18 +17050,18 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
+// library-upgrade-session.js — 升级「人能看见的那一层」
+//
+// 职责分工（单一权威）：
+//   library-upgrade.js      探测/回执/校验（引擎地基）
+//   library-upgrade-run.js  真正搬文件（执行）
+//   本文件                  选项、体检话术、终态话术（界面只吃这一层）
+// 这样"选项里不许有默认值""没做完不许说完成"这些规矩能被测试锁死，而不是靠界面自觉。
+//
+// 用户 2026-09-11 拍板：
+//   - 升级默认**不预设**模式，每次弹窗让她自己选 → upgradeModeChoices() 里没有任何默认/推荐标记，
+//     且 runUpgrade() 不传模式直接报错（绝不替她选）。
+//   - 3.0 逻辑方案 ⑥：没做完不许说已完成（有失败/未闭合 → 必须说"没有完成"）。
 
 const upgrade = require('./library-upgrade');
 const run = require('./library-upgrade-run');
@@ -16823,16 +17069,16 @@ const takeover = require('./library-takeover');
 
 const { UPGRADE_MODES, MODERN_META_DIR, normalizePath } = upgrade;
 
-
-
+// 给界面用的两个选项。刻意**不带** default/recommended/checked 之类字段：
+// 一旦带上，界面就能"顺手"帮用户选好，那就违背了用户那次拍板。
 function upgradeModeChoices() {
   return [
     {
       mode: UPGRADE_MODES.IN_PLACE,
       label: '原地升级（就在当前资料库上整理）',
-      
-      
-      
+      // 注意：这里**不许提附件**。外面只发布过 2.9.85，而 2.9.85 没有附件这一层，
+      // 所以新用户库里是没有任何附件的——话术里提附件会让他以为"我有附件"。
+      // 真有附件本体的库，会在升级结果里（notes）按实际情况提示。
       detail: '把老命名的文件挪到规范位置。会动到你正在用的这个库；'
         + '没搬成功的文件会原样留着，不会丢。',
     },
@@ -16849,13 +17095,13 @@ function hasLegacyTreeNames(paths) {
   return upgrade.LEGACY_TREE_ROOTS.some((root) => paths.some((p) => p === root || p.startsWith(`${root}/`)));
 }
 
-
+// 体检：这个库要不要升级？为什么？要搬多少件？
 async function inspectUpgrade({ io, sourceName = '' } = {}) {
   if (!io) throw new Error('inspectUpgrade 需要 io');
   const probe = await upgrade.probeLibraryUpgrade(io);
-  
-  
-  
+  // 先问"要不要接手"：接手的判据是**实际有多少文件需要换位置**（比"有没有升级回执"准得多）。
+  // 真机事实：katex公式修改 那个库是 2.9.85 直接用规范排布建的、没有回执，
+  // 按回执判会被误报成"要升级、要搬 1293 件"（其实一件都不用搬）→ 用户卡死。
   const takeoverReport = await takeover.inspectTakeover({ io, sourceName });
   if (takeoverReport.needed) {
     return {
@@ -16931,7 +17177,7 @@ async function inspectUpgrade({ io, sourceName = '' } = {}) {
   };
 }
 
-
+// 让用户选完之后真正开跑。mode 必须显式给出（resolveUpgradeMode 会对空值报错）。
 async function runUpgrade({
   io = null,
   sourceIo = null,
@@ -16962,11 +17208,11 @@ async function runUpgrade({
     onProgress,
     ...(now ? { now } : {}),
   });
-  
+  // 只有真的成功才谈得上"切到新库"；没成功就是没切（旧库仍是当前库）
   return finalize({ result, mode: resolvedMode, library_switched: result.status === 'complete' });
 }
 
-
+// 终态话术：说清做没做完、剩多少、东西有没有丢、接下来能干什么。
 function finalize({ result, mode, library_switched }) {
   const notes = [];
   if (result.attachment_bodies_present) {
@@ -17033,40 +17279,40 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// library-upgrade.js — 继承 2.9.85 的「资料库升级子系统」（numbered-v1 布局升级）
+//
+// 为什么有这个文件：3.0 以前只有 v2.9.3 时代的迁移（migration/runner.js），
+// 完全认不出 2.9.85 的 numbered-v1 库（真机核对：干净库 ChatGPT新 被 3.0 判成
+// adoptable = 当成没被管理的库，90_工程文件/conversation-index.json 里的对话一个都看不见）。
+// 本文件照 2.9.85 的原文实现沿用，不另发明一套。
+//
+// 2.9.85 的原文对应（发布件里抽出来的实现）：
+//   LIBRARY_LAYOUT_VERSION_2983      → LIBRARY_LAYOUT_VERSION
+//   LIBRARY_UPGRADE_RECEIPT_PATH     → UPGRADE_RECEIPT_PATH
+//   LIBRARY_UPGRADE_STAGING_PATH     → UPGRADE_STAGING_PATH
+//   probeLibraryUpgrade281(root)     → probeLibraryUpgrade(io)
+//   needsLibraryUpgrade281(probe)    → needsLibraryUpgrade(probe)
+//   validateMigratedLibrary281       → validateMigratedLibrary(sourceIndex, targetIndex)
+//   canResumeUpgradeTarget281        → canResumeUpgradeTarget(staging, fingerprint)
+//   runInPlaceUpgrade281 / runNewDirectoryUpgrade281 → 两种模式（编排见 UPGRADE_MODES）
+//
+// 用户 2026-09-11 拍板：升级模式**不预设默认值**，每次弹窗让用户自己选。
+//   所以 resolveUpgradeMode() 对空/未知模式一律报错，绝不替用户选。
 
 const { VERSION_CENTER } = require('../version-center');
 const { META_ROOT, META_DIR_NAME, LEGACY_META_ROOT, META_INDEX_PATH, LEGACY_META_INDEX_PATH } = require('../storage/meta-paths');
 
-
+// ── 目录规范常量（与 sync/path-plan.js 的 ENGINEERING_ROOT 同源，编号规范）──
 const ENGINEERING_ROOT = '90_工程文件';
 const INTERNAL_STATE_ROOT = `${ENGINEERING_ROOT}/内部状态`;
 const MIGRATIONS_ROOT = `${INTERNAL_STATE_ROOT}/migrations`;
 const PUBLIC_INDEX_PATH = `${ENGINEERING_ROOT}/conversation-index.json`;
 const INTERNAL_INDEX_PATH = `${INTERNAL_STATE_ROOT}/index.json`;
 
-
-
-
-
+// 插件自己的元数据目录：3.0 以前写在库根 `.ai-chat-flow/`；
+// 规范要求 90_工程文件 收纳它（2.9.85 用 `.chatgpt-export` + `内部状态/`）。
+// 注意：这里要的是**目录名**（用来拼老位置候选、做路径换算），不是规范全路径；
+// 规范全路径由 storage/meta-paths.js 的 META_ROOT 独家提供。
 const MODERN_META_DIR = META_DIR_NAME;
 const LEGACY_META_DIR = '.chatgpt-export';
 
@@ -17076,18 +17322,18 @@ const UPGRADE_STAGING_PATH = `${MIGRATIONS_ROOT}/2.9.81-library-upgrade-staging.
 
 const UPGRADE_MODES = Object.freeze({ IN_PLACE: 'in-place', NEW_DIRECTORY: 'new-directory' });
 
-
+// 规范版（numbered-v1）顶层
 const NUMBERED_TREE_ROOTS = Object.freeze([
-  ...Object.values(require('./layer-numbering').DEFAULT_LAYER_DIRECTORIES),   
+  ...Object.values(require('./layer-numbering').DEFAULT_LAYER_DIRECTORIES),   // ⚠️ §V5：层名只在一处定义
   '10_项目', '11_归档', '12_已删除', '20_文件库',
 ]);
-
+// 老版本顶层名字（2.9.85 要求认得出来的）
 const LEGACY_TREE_ROOTS = Object.freeze([
   '原始数据', 'JSON', 'Markdown', 'PDF', '项目', '归档', '已删除', 'Archive', 'Deleted',
 ]);
 
-
-
+// 账本候选位置，顺序 = 权威顺序（先认最新的、再认老的）。
+// 3.0 规范位置（90_工程文件/.ai-chat-flow/）排第一：这正是"账本搬家"之后要认的位置。
 const MODERN_INDEX_PATH = `${ENGINEERING_ROOT}/${MODERN_META_DIR}/index.json`;
 const KNOWN_INDEX_CANDIDATES = Object.freeze([
   MODERN_INDEX_PATH,
@@ -17133,11 +17379,11 @@ function hasFileUnder(pathSet, root) {
   return false;
 }
 
-
-
-
-
-
+// ── 升不升级：判据 ────────────────────────────────────────────
+// 2.9.85 原文：
+//   hasPluginEvidence = 有账本，或存在任一旧目录名，或新目录里已经有文件
+//   receiptComplete   = 回执写着 numbered-v1，或（账本版本已是当前版本 且 没有未完成的 staging）
+//   interrupted       = staging 存在且 complete !== true（上次升级中途断了）
 
 async function probeLibraryUpgrade(io) {
   const pathSet = await readPathSet(io);
@@ -17197,7 +17443,7 @@ function needsLibraryUpgrade(probe = {}) {
   return Boolean(probe?.hasPluginEvidence && !probe?.receiptComplete);
 }
 
-
+// ── 升级模式：不许有默认值（用户 2026-09-11 拍板）──
 function resolveUpgradeMode(mode) {
   const value = String(mode ?? '').trim();
   if (value === UPGRADE_MODES.IN_PLACE || value === UPGRADE_MODES.NEW_DIRECTORY) return value;
@@ -17210,11 +17456,11 @@ function resolveUpgradeMode(mode) {
   throw error;
 }
 
-
-
-
-
-
+// ── 迁移后校验：目标库必须含源库每一个对话（2.9.85 validateMigratedLibrary281）──
+// 兼容两种账本形状：
+//   2.9.85：conversations 的 key 就是原生 conversation_id；
+//   3.0   ：key 是 conversation_uid，原生 ID 在条目的 conversation_id 里。
+// 判据不变（目标缺一个就不算成功），只是不因 key 命名不同而误报"全缺"。
 function conversationIdsFromIndex(index) {
   const conversations = index?.conversations;
   const ids = [];
@@ -17240,7 +17486,7 @@ function validateMigratedLibrary(sourceIndex, targetIndex) {
   return { ok: missing.length === 0, sourceCount: sourceIds.length, targetCount: targetIds.size, missing };
 }
 
-
+// ── 断点续跑 ──
 function canResumeUpgradeTarget(staging, sourceFingerprint) {
   return Boolean(
     staging
@@ -17249,12 +17495,12 @@ function canResumeUpgradeTarget(staging, sourceFingerprint) {
   );
 }
 
-
-
-
-
-
-
+// ── 回执 / 暂存：形状与真机回执一致 ──
+// 真机样例（干净库 ChatGPT新/90_工程文件/内部状态/migrations/2.9.81-library-upgrade.json）：
+//   {schema_version:"1.0", library_layout_version:"numbered-v1", target_version:"2.9.83",
+//    complete:true, mode:"new-directory", source_name:"ChatGPT", source_fingerprint:"0034ec…",
+//    completed_at:"2026-09-06T02:16:43.722Z", total:1695, verified:1695,
+//    validation:{ok:true, sourceCount:283, targetCount:283, missing:[]}}
 function buildUpgradeReceipt({
   mode,
   targetVersion = VERSION_CENTER.app,
@@ -17405,6 +17651,10 @@ function contentIntents(content = {}) {
 
 
 
+// conversationUids：只审这几条对话（"我就要保存这几条"时用）。
+// 为什么要有它：全库审计是逐对话做的（每条还要读一遍附件位置），她 282 个对话时会明显等；
+// 而且**全库审计会把别的对话的待确认项一起翻出来，把"只保存这 3 条"这件事挡住**。
+// ⚠️ 只收窄"审哪些对话"；根目录是否扫全（trusted）仍然按全库判定，绝不因为收窄而放松判断。
 async function scanLocalLibrary(io, { index, rulesState = null, mode = 'quick', onProgress = async () => {}, conversationUids = null } = {}) {
   const rules = rulesState || await readRules(io);
   const scan = await scanMajorRepresentations(io, { mode, index, onProgress });
@@ -17432,13 +17682,18 @@ async function scanLocalLibrary(io, { index, rulesState = null, mode = 'quick', 
       
       
       
+      // ⚠️ 第 4 个参数（**按层分的"认不出身份"清单**）必须传（2026-09-19，审计 F01 后半）：
+      //   不传的话，她**只把 Markdown 改个名**就会被判成"这条对话被删了"→ 自动回收。
+      //   判据在 `local-audit.representationChange`：**同层还有认不出的文件 = 证明不了删除 = 不许回收**。
       let major = await classifyMajorChange(entry, scan.observed.get(nativeId) || { raw:[], json:[], markdown:[], attachments:[] }, unreadablePaths, unreadableByKind, scan.paths, io);
       const attachments = await attachmentAudit(io, entry, scan.paths, globalThis.crypto, { mode, onProgress });
       major = mergeAttachmentPlacementVector(major, attachments);
       
       
-      /* [REV-2026-10-08] 附件侧的失败一律是 **auto 记账**（`auto_notes` / `unreadable`），
-         不再当成"要用户拍板的歧义"（用户定：不存在 attachment-duplicate / attachment-ref-unreadable）。 */
+      // ⚠️ 2026-09-28 附件收尾：`unreadable`（读失败的修复事实）也要算进"这条有变化" ——
+      //   否则一件"读不出来"既不算歧义、又不算变化，就会**从两边掉下去、谁都不说**。
+      // [REV-2026-10-08] 附件侧的失败一律是 **auto 记账**（`auto_notes` / `unreadable`），
+      //   不再当成"要用户拍板的歧义"（用户定：不存在 attachment-duplicate / attachment-ref-unreadable）。
       if (major || attachments.auto_notes?.length || attachments.unreadable?.length || attachments.moves.length || attachments.deletions.length || attachments.modifications.length || attachments.additions.length || attachments.archive_needed.length || attachments.collection_change || attachments.relation_changes?.length) {
         changes.push({ conversation_uid:uid, conversation_id:nativeId, title:entry.title || '未命名对话', major, attachments, type:major?.type || 'attachment-change' });
       }
@@ -17496,6 +17751,9 @@ function createLocalLibraryCore({ io, indexStore = null, attachmentStore = null,
     
     
     
+    // ⚠️ `onProgress` 必须往下传（2026-09-19 修审计 F06 时被我漏过一次，当天就被 AUDIT-SCOPE-002 抓住）：
+    //   界面就是靠 `phase:'conversation-audit'` 那一串说"正在检查 3/307 · 标题"的。
+    //   不传 = 她按下"检查变化"之后**几分钟里一个字都不变**（正是她最烦的"白等"）。
     async scanChanges({ mode = 'quick', onProgress = async () => {}, rulesState = null, index = null } = {}) {
       const normalizedMode = mode === 'deep' ? 'deep' : 'quick';
       const loadedIndex = index || await loadIndex();
@@ -17522,6 +17780,13 @@ function createLocalLibraryCore({ io, indexStore = null, attachmentStore = null,
     
     
     
+    // ⚠️ 2026-09-19 修审计 F28（潜伏代码合同）：**没执行器就不许算"已应用"**。
+    //   以前：`if (typeof lifecycle?.applyIntent === 'function') await …`，然后**无条件** `applied += 1`
+    //   → 没有执行器时，输入一个 intent 会得到 `applied:1`，而盘上只写了一份 checkpoint
+    //   （**没做也说做了** —— 这正是她最恨的那种假成功）。
+    //   ⚠️ 审计也说了：**当前用户按钮没有走这条路**（不能据此说"她现在点某按钮就假成功"）；
+    //   但"修 F06 把这条新核心接上"的时候，这个假应用会被带进生产 —— 所以先把合同补齐。
+    //   现在的合同：有执行器 → 跑完（且落盘成功）才算 applied；没有执行器 → **拒绝**，如实报未处理。
     async commit(intentSet = {}) {
       const intents = intentSet?.intents || [];
       const hasApplier = typeof lifecycle?.applyIntent === 'function';
@@ -17537,7 +17802,7 @@ function createLocalLibraryCore({ io, indexStore = null, attachmentStore = null,
       for (const intent of intents) {
         try {
           await lifecycle.applyIntent(intent);
-          applied += 1;                          
+          applied += 1;                          // **只有真跑完了才计数**
         } catch (error) {
           failed.push({ intent: String(intent?.kind || intent?.type || 'unknown'), message: String(error?.message || error) });
         }
@@ -17566,44 +17831,44 @@ module.exports = { CHECKPOINT_PATH, createLocalLibraryCore, scanLocalLibrary, co
 
 'use strict';
 
+// pdf-layer.js — 「`03_PDF` 那一层补进账本」（2026-09-19，按她的话：**在 2.9.85 的基础上理解 3.0 的变化**）
+//
+// 她 2026-09-19 的原话（意思）：
+//   「**因为我们 2.9.85 是有这个 PDF 的这个功能的，所以说你要看一下怎么样兼容这个升级**……
+//     对于我自己来说，因为我是不停迭代的，这里面已经迭代了 100 个版本了，所以对我来说可能会比较严重，
+//     但是**对于 2.9.85 我发布过的正式版，对于他们来说，这个就不存在这种问题**，你得看这个来理解。」
+//
+// 查实的事实（源码级，不是猜）：
+//   · `03_PDF` 那一层**2.9.85 就有**（渲染器就是从 2.9.85 逐字节移植进来的）；
+//   · 但**2.9.85 → 3.0 的"就地接手"那条链**（`migration/runner.js` 的 `indexEntryFor`）只写了
+//     `raw_path / json_path / markdown_path` —— **一个字的 `pdf_path` 都没写**。
+//   后果（对 2.9.85 正式版用户，不是她那个测试库）：升级之后他们的 PDF 文件**还在盘上**，
+//     但 3.0 账本不认它们 → 提取时会说"这条对话还没有 PDF 阅读层"（**那是一句假话**：
+//     他明明有 280 个），附件对账也数不到这一层。
+//   · 升到**新目录**那条链（`library-upgrade-run.js`）反而带了 pdf（连"账本没记就按 markdown 同伴推"都写了）——
+//     两条路不一致，这就是要补的地方。
+//
+// 规矩（她定的三条）：
+//   ① **只认盘上真有的**：推出来的路径必须**确实存在**才写进账本（绝不写一个指空的路径）；
+//   ② **一个字节都不动内容**：只补账本那一个字段（PDF 是可重建视图，我们不重渲、不删、不改名）；
+//   ③ **"没有"和"不知道"分开**：推不出/查不到就是不补，并如实报数（不许拿 0 冒充"查过了没问题"）。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/* ⚠️ 2026-09-30（她定的 §V5）：**这一层的目录名不再写死** —— 号是她排出来的，
+   所以名字从"这一趟生效的那一套"里取（默认 = 现在的样子 = `03_PDF`）。
+   认"这条路径在不在这层里"也不许再拿 `startsWith('02_Markdown/')` 比 ——
+   她改了号之后，只有"看名字那半截"才认得出来（`03_PDF` 与 `01_PDF` 都认成 PDF）。
+   ⚠️ 这里**直接 require 纯模块** `layer-numbering`，**不许**去 require `sync/path-plan`
+     （那份状态已经从 path-plan 搬进纯模块了：path-plan 是被 require 的大户，绕回来会成环）。 */
 const layerNumbering = require('./layer-numbering');
 function pdfRoot() { return layerNumbering.currentDirs().pdf; }
 
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 
-
+// `02_Markdown/未归类/甲__aaaaaa.md` → `03_PDF/未归类/甲__aaaaaa.pdf`（03_PDF 那一层的换算只看名字那半截，跟她排的号无关）
 function derivePdfPath(markdownPath) {
   const value = normalizePath(markdownPath);
   if (!value.toLowerCase().endsWith('.md')) return '';
-  
+  // 认层只看名字那半截：不管是 02_Markdown 还是（她改号之后的）01_Markdown，都认得出
   const markdownLayer = layerNumbering.layerFromPath(value);
   if (markdownLayer && markdownLayer.layer === 'markdown') {
     const rest = value.slice(markdownLayer.directory.length + 1);
@@ -17615,13 +17880,13 @@ function derivePdfPath(markdownPath) {
   return [...parts, leaf].join('/');
 }
 
-
-
-
-
-
-
-
+/**
+ * 纯判据：哪几条对话需要把 PDF 那一层补进账本。
+ * @param {object} p
+ * @param {object} p.index 账本
+ * @param {Set|Array} p.paths **这一趟列出来的全库路径**（必须有；不给就返回空 + 原因 —— 绝不猜）
+ * @returns {{plans:Array<{conversation_uid:string, pdf_path:string, markdown_path:string}>, considered:number, reason:string}}
+ */
 function planPdfLayerAccounting({ index = null, paths = null } = {}) {
   if (!index?.conversations) return { plans: [], considered: 0, reason: 'no-index' };
   if (!paths) return { plans: [], considered: 0, reason: 'no-path-list' };
@@ -17631,12 +17896,12 @@ function planPdfLayerAccounting({ index = null, paths = null } = {}) {
   for (const [uid, entry] of Object.entries(index.conversations)) {
     if (!entry || entry.local_state === 'deleted') continue;
     const recorded = normalizePath(entry.pdf_path || entry.paths?.pdf || '');
-    if (recorded) continue;                                  
+    if (recorded) continue;                                  // 账本已经记着 → 不碰
     const markdown = normalizePath(entry.markdown_path || entry.paths?.markdown || '');
     if (!markdown) continue;
     considered += 1;
     const derived = derivePdfPath(markdown);
-    if (!derived || !pathSet.has(derived)) continue;          
+    if (!derived || !pathSet.has(derived)) continue;          // 盘上没有 → **不写**（绝不写指空的路径）
     plans.push({ conversation_uid: String(uid), pdf_path: derived, markdown_path: markdown });
   }
   return { plans, considered, reason: 'ok' };
@@ -17657,9 +17922,9 @@ async function applyPdfLayerAccounting({ index = null, plans = [], persistIndex 
 }
 
 module.exports = { derivePdfPath, planPdfLayerAccounting, applyPdfLayerAccounting, normalizePath, pdfRoot };
-
-
-
+/* ⚠️ 2026-09-30（§V5）：老名字 `PDF_ROOT` **保留**，但它是**取值器**、不再是常量 ——
+   这一层的目录名现在跟着"她排的顺序"走（默认还是 `03_PDF`）；
+   谁按这个名字读，读到的都是"这一趟生效的那个名字"。 */
 Object.defineProperty(module.exports, 'PDF_ROOT', { enumerable: true, get: () => pdfRoot() });
 })(module, module.exports, require);
 
@@ -17670,23 +17935,23 @@ Object.defineProperty(module.exports, 'PDF_ROOT', { enumerable: true, get: () =>
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// project-rename.js — 「网页上项目改了个名 → 本地那个文件夹跟着改」（2026-09-19 她亲口要的）
+//
+// 她的原话（意思是规则，不是建议）：
+//   「网上项目改名了，那本地也要跟着改名啊。那其实它和那个文件名就是你改文件名，
+//     它其实走的是**同一个代码，同一个逻辑** —— **如果你在本地改名了，那他不会动网上的；
+//     那如果你在网上改名了，他会改本地的。**」
+// → 方向规则跟 `library/rename-map.js` 里"对话标题"那条**完全一样**：
+//   本地改过 → 记成本地覆盖、网页改名不覆盖它；本地没动过 → 网页改名同步到本地（真搬文件夹）。
+//
+// 搬的规矩也**一条都不放松**（跟文件线改名、跟换主轴同一套）：
+//   ① 先复制 → **回读核对大小** → **账本落盘** → 才删旧（账本没落盘，一个旧文件都不删）；
+//   ② 目标位置已经有东西 → **一个字不动**，如实报（绝不覆盖/合并她任何东西）；
+//   ③ 能续：一次没搬完（关页面/单条失败）→ 下次接着搬，账本说了算；
+//   ④ 单条失败不拖垮别的，**永远不抛**。
+//
+// 为什么整段搬（一个文件夹）而不是逐条对话搬：项目那层是**副本**（`10_项目/<项目名>/` 下四层 + 货架），
+//   一条对话一条对话地搬会中途留下"一半新名字一半旧名字"的状态；整段搬配"每批落盘"更安全。
 
 const PROJECT_ROOT = '10_项目';
 
@@ -17721,7 +17986,7 @@ function renameProjectPath(path, fromPrefixes, toPrefixes) {
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); }
 function decodeText(value) { return value == null ? '' : (typeof value === 'string' ? value : new TextDecoder().decode(value)); }
 
-
+/** 纯判据：这个项目要不要改名、搬哪些文件（不碰盘，可单测） */
 function planProjectRename({ index = null, projectId = '', fromName = '', toName = '', paths = [], axis = null } = {}) {
   const from = String(fromName || '').trim();
   const to = String(toName || '').trim();
@@ -17739,7 +18004,7 @@ function planProjectRename({ index = null, projectId = '', fromName = '', toName
       if (path.startsWith(fromPrefixes[i])) files.push({ from: path, to: `${toPrefixes[i]}${path.slice(fromPrefixes[i].length)}` });
     }
   }
-  
+  // 目标那一格**已经有东西** → 宁缺勿错：不动（可能另一个项目就叫新名字，或者她自己在那边放了文件）
 const conflicts = normalized.filter((path) => toPrefixes.some((prefix) => path.startsWith(prefix)));
   const conversations = [];
   for (const [uid, entry] of Object.entries(index?.conversations || {})) {
@@ -17755,7 +18020,7 @@ const conflicts = normalized.filter((path) => toPrefixes.some((prefix) => path.s
   return { ok: true, reason: 'ok', from, to, project_id: id, axis: axisValue, files, conversations, conflicts: conflicts.slice(0, 20), conflict_count: conflicts.length };
 }
 
-
+/** 账本要跟着改的地方（**一处写清**：归属名 + 视图的 project_name 与 path） */
 function applyRenameToEntry(entry, { from, to, projectId = '', axis = null }) {
   const axisValue = normalizeAxisValue(axis || getConfirmedAxis());
   if (!entry || typeof entry !== 'object') return false;
@@ -17767,8 +18032,8 @@ function applyRenameToEntry(entry, { from, to, projectId = '', axis = null }) {
       const sameId = projectId && String(item?.id || '') === String(projectId);
       const sameName = String(item?.name || '') === from;
       if (!sameId && !sameName) return item;
-      
-      
+      // ⚠️ "改了没有"要按**值**判：同 id 再跑一次（已经是新名字）不许再报 changed ——
+      //   报假 changed 会让上层白落一次盘、还会跟她报一句"改了"（其实一个字没动）。
       if (String(item?.name || '') === to) return item;
       changed = true;
       return { ...item, name: to };
@@ -17793,10 +18058,10 @@ function applyRenameToEntry(entry, { from, to, projectId = '', axis = null }) {
   return changed;
 }
 
-
-
-
-
+/**
+ * 真搬。**永远不抛**。
+ * @returns {Promise<{changed:boolean, moved:number, skipped:Array, conversations:number, pending_delete:number, reason:string}>}
+ */
 async function applyProjectRename({
   io = null,
   index = null,
@@ -17808,7 +18073,7 @@ async function applyProjectRename({
   const result = { changed: false, moved: 0, skipped: [], conversations: 0, pending_delete: 0, reason: 'ok' };
   if (!io || !index || !plan?.ok) return { ...result, reason: plan?.reason || 'no-plan' };
   if (plan.conflict_count) {
-    
+    // 目标那一格已经有东西 → **一个字都不动**（宁缺勿错）
     return { ...result, reason: 'target-exists', skipped: plan.conflicts.map((path) => ({ path, reason: 'target-exists' })) };
   }
   const copied = [];
@@ -17827,7 +18092,7 @@ async function applyProjectRename({
       result.skipped.push({ path: file.from, reason: `failed: ${String(error?.message || error)}` });
     }
   }
-  
+  // ② **账本先落盘**（这一步过了才敢删旧文件）
   let ledgerChanged = false;
   for (const uid of plan.conversations) {
     const entry = index.conversations?.[uid];
@@ -17836,12 +18101,12 @@ async function applyProjectRename({
   }
   result.conversations = plan.conversations.length;
   if (persistIndex) { await persistIndex(index); ledgerChanged = true; }
-  
+  // ③ 账本落盘之后才删旧
   for (const file of copied) {
     try { await io.remove(file.from); }
     catch (error) { result.pending_delete += 1; result.skipped.push({ path: file.from, reason: `kept-old: ${String(error?.message || error)}` }); }
   }
-  
+  // ④ 老文件夹空了就收掉（不空就原样留着 —— 里面可能是她自己放的东西）
   try {
     const fromPrefixes = projectFolderPrefixes(plan.from, plan.axis || getConfirmedAxis());
     const leftovers = typeof io.listPaths === 'function' ? (await io.listPaths()).map(normalizePath).filter((path) => fromPrefixes.some((prefix) => path.startsWith(prefix))) : [];
@@ -17851,7 +18116,7 @@ async function applyProjectRename({
   return result;
 }
 
-
+/** 从账本里找出"网页名和本地名不一致"的项目（纯函数，给漏斗用） */
 function projectRenamesFrom({ index = null, projectNames = null, decisionFor = null } = {}) {
   const names = projectNames instanceof Map ? projectNames : new Map(Object.entries(projectNames || {}));
   const groups = new Map();
@@ -17872,8 +18137,8 @@ function projectRenamesFrom({ index = null, projectNames = null, decisionFor = n
   for (const [key, group] of groups) {
     const remoteName = group.project_id ? String(names.get(group.project_id) || '') : '';
     if (!remoteName) continue;
-    
-    
+    // 同一个 id 在本地出现多个名字（历史上改过/搬过一半）→ 只认"跟网页不一样"的那一个名字去改；
+    // 对不上就**不动**（宁缺勿错），如实交给上层报出来。
     const candidates = [...group.local_names].filter((name) => name && name !== remoteName);
     if (candidates.length !== 1) {
       if (candidates.length > 1) out.push({ project_id: group.project_id, remote_name: remoteName, reason: 'ambiguous-local-names', local_names: candidates, conversations: group.conversations });
@@ -17906,15 +18171,15 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
+// quick-snapshot.js — 「网页那一份记下来的东西」：**项目 id → 项目名**（以及快选清单的分桶）。
+//
+// 为什么要单独一个模块（2026-09-19 修审计 F17，P1）：
+//   项目视图那一层（`10_项目/<项目名>/…`）**只认项目名**，而名字唯一的来源就是这份快照。
+//   以前**只有"她打开快选面板"那条路**会去写它（`app-controller` 里的 `persistQuickSnapshot`），
+//   于是审计的现场是（P26）：**只有原始里的项目 id、快照里没有名字 → 一条都不铺**，
+//   而她如果先做的是"完整导出"（根本没打开过面板），项目视图就整层缺着、还不说为什么。
+//   验收（审计原话）：「全量保存**不依赖用户先打开某个筛选面板**；未识别名称应显示原因，不默默缺视图。」
+//   所以把"写名字"这件事收进这个模块：**保存那条漏斗**和**设置/快选面板**都调同一处。
 
 const { META_QUICK_CATALOG_SNAPSHOT_PATH } = require('../storage/meta-paths');
 
@@ -17945,7 +18210,7 @@ function normalizeQuickSnapshotFile(value) {
 async function readQuickSnapshotFile(io) {
   try {
     return normalizeQuickSnapshotFile(JSON.parse(decodeText(await io.read(QUICK_CATALOG_SNAPSHOT_PATH))));
-  } catch { return normalizeQuickSnapshotFile(null); }      
+  } catch { return normalizeQuickSnapshotFile(null); }      // 没有 / 坏了 → 当空（不抛）
 }
 async function writeQuickSnapshotFile(io, value, now = () => new Date().toISOString()) {
   const next = normalizeQuickSnapshotFile(value);
@@ -17962,7 +18227,7 @@ function normalizeProjectRows(projects = []) {
     }))
     .filter((item) => item.id);
 }
-
+// 把"网页上的项目清单"记进快照（**只写名字**，不动清单分桶）。
 async function recordProjectNames({ io, sourceScope = null, projects = [], now = () => new Date().toISOString() } = {}) {
   const rows = normalizeProjectRows(projects);
   const key = quickSourceScopeKey(sourceScope);
@@ -17972,7 +18237,7 @@ async function recordProjectNames({ io, sourceScope = null, projects = [], now =
   await writeQuickSnapshotFile(io, file, now);
   return { written: true, count: rows.length, key, refreshed_at: file.projects_by_source[key].refreshed_at };
 }
-
+// 查"这个库里记着的项目名"（读不到就是空表 —— 调用方要如实说"查不到名字"，不许编）
 async function projectNamesFor({ io, sourceScope = null } = {}) {
   const file = await readQuickSnapshotFile(io);
   const key = quickSourceScopeKey(sourceScope);
@@ -18002,24 +18267,24 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// rename-map.js — **原名映射账**（冻结基线 02 §6，2026-09-16 补上）
+//
+// 她的原话口径（2026-09-06 拍板，写进冻结规范）：
+//   「网页标题改不了 → **本地改名只改本地**，网页不受影响」
+//   「**身份认 conversation_id**，不认名字」
+//   「**记录原名映射**：文件里记'网页上原来叫 A → 本地被你改成 B'，**长期保留**」
+//   「**不覆盖规则（关键）**：只要识别到本地名是你手动改过的（B）→ 网页同步回来**不许用网页名 A 覆盖 B**；
+//     只有本地从未改过（一直叫网页名）时，网页改名才同步成新名」
+//
+// 3.0 以前只有半套：`local_leaf_names`（文件的叶子名）记住了本地名 → 同步时**路径**不会被拉回去。
+// 但 **显示的标题**会被网页名覆盖、**"网页原来叫什么"这件事没有任何地方记着**。
+// 这个模块就是那本账：
+//   · 她在文件管理器里改了名 → `recordLocalRename()` 记一笔（网页原名 + 本地新名 + 时间）
+//   · 之后每次同步 / 重新抓取 → `preferredTitleFor()` 一律用**本地名**，同时把"网页现在叫什么"更新进账里
+//   · 从没改过的对话 → 照旧跟网页走（网页改名 → 本地一起改）
+//
+// 为什么单独一个文件而不是写进 index：index 每次同步整份重写，映射会被顺手冲掉；
+// 而且这本账要**长期保留**（她可能要回头看"这条原来叫什么"）。
 
 const {
   META_RENAME_MAP_PATH,
@@ -18048,14 +18313,14 @@ function normalizeMap(value) {
       last_remote_title_seen: entry.last_remote_title_seen || null,
     };
   }
-  
-  
-  
-  
-  
-  
-  
-  
+  // ⚠️ **项目名走同一本账**（她 2026-09-19 亲口）：
+  //   「网上项目改名了，那本地也要跟着改名啊。那其实它和那个文件名就是你改文件名，它其实走的
+  //     是同一个代码，同一个逻辑 —— 如果你在本地改名了，那他不会动网上的；
+  //     那如果你在网上改名了，他会改本地的。」
+  //   所以项目也按**同一套方向规则**记在这里（键是项目 id `g-p-…`）：
+  //     · `local_name` = 本地文件夹在用的名字（她手动改过就是她改的那个）
+  //     · `remote_name` = 网页上现在叫什么
+  //     · 有本地覆盖 → 网页改名**不覆盖**本地；没有 → 网页改名**同步到本地**
   const projects = {};
   for (const [id, item] of Object.entries(value.projects || {})) {
     if (!item || typeof item !== 'object') continue;
@@ -18083,7 +18348,7 @@ async function saveRenameMap({ io, map, path = META_RENAME_MAP_PATH, now = () =>
   return next;
 }
 
-
+// 「你在本地把它改名了」——记一笔。同一对话再改一次就覆盖成本地名（原名保留第一次的网页名）。
 async function recordLocalRename({
   io,
   uid,
@@ -18104,7 +18369,7 @@ async function recordLocalRename({
   const remote = String(remoteTitle || '').trim();
   map.entries[key] = {
     conversation_id: conversationId || prior?.conversation_id || null,
-    
+    // 永远保留**第一次**记下的网页原名（她要的就是"原来叫什么"）
     remote_title: prior?.remote_title || remote || '',
     local_title: local,
     kinds: [...new Set([...(prior?.kinds || []), ...(Array.isArray(kinds) ? kinds : [])].map(String))],
@@ -18121,16 +18386,16 @@ async function renameForUid({ io, uid, path = META_RENAME_MAP_PATH } = {}) {
   return map.entries[String(uid || '')] || null;
 }
 
-
-
-
-
-
-
-
-
-
-
+/**
+ * 同步/重新抓取时该用哪个标题？——**这本账的唯一出口**。
+ *   · 有映射（你改过名）→ 用**本地名**；顺手把"网页现在叫什么"更新进账里（不改本地名）
+ *   · 没有映射 → 跟网页走（返回 remoteTitle）
+ * 返回 { title, source: 'local-rename' | 'remote', entry }
+ */
+// ── 项目名：**同一本账、同一套方向规则**（她 2026-09-19 亲口）──────────────────────────
+//   · 她在本地把 `10_项目/<名字>/` 改了名 → 记成本地覆盖（`local_override`）→ 网上改名**不覆盖**它
+//   · 网页上改名了、本地没动过 → **本地跟着改**（`projectRenameDecision` 说"用网页名"，
+//     真搬文件夹的活在 `library/project-rename.js`）
 async function projectRenameFor({ io, projectId, path = META_RENAME_MAP_PATH } = {}) {
   const map = await readRenameMap({ io, path });
   return map.projects[String(projectId || '')] || null;
@@ -18144,7 +18409,7 @@ async function recordProjectRename({
   if (!key) return { recorded: false, reason: 'missing-project-id' };
   const map = await readRenameMap({ io, path });
   const prior = map.projects[key] || null;
-  
+  // 网页原名**长期保留**（跟对话标题那条一样：她要回头看"原来叫什么"）
   map.projects[key] = {
     local_name: String(localName || prior?.local_name || ''),
     remote_name: String(prior?.remote_name || remoteName || ''),
@@ -18157,12 +18422,12 @@ async function recordProjectRename({
   return { recorded: true, entry: saved.projects[key] };
 }
 
-
-
-
-
-
-
+/**
+ * 「这个项目的本地文件夹该叫什么」——项目名那一侧的**唯一出口**（跟 `preferredTitleFor` 同一个形状）。
+ *   有本地覆盖 → 用**本地名**（网页改名只更新 `last_remote_name_seen`，不动本地）
+ *   没有覆盖   → **跟网页走**（网页改名 → 返回网页名，调用方去搬文件夹）
+ * @returns {{name:string, source:'local-override'|'remote', move_required:boolean, override:object|null}}
+ */
 function projectRenameDecision({ record = null, remoteName = '', currentName = '' } = {}) {
   const remote = String(remoteName || '').trim();
   const current = String(currentName || '').trim();
@@ -18184,7 +18449,7 @@ async function preferredTitleFor({
   const entry = await renameForUid({ io, uid, path });
   if (!entry || !entry.local_title) return { title: remote, source: 'remote', entry: null };
   if (remote && remote !== entry.last_remote_title_seen) {
-    
+    // 网页改名了 —— 但**你改过的名不许被覆盖**；只把"网页现在叫什么"记下来
     const map = await readRenameMap({ io, path });
     map.entries[String(uid)] = { ...entry, last_remote_title_seen: remote };
     try { await saveRenameMap({ io, map, path, now }); } catch {  }
@@ -18216,47 +18481,47 @@ module.exports = {
 
 'use strict';
 
+// restock-decision.js — 「这个货架该不该补」的**唯一判据**（她 2026-09-16 亲口定的两条铁律）
+//
+// 为什么单独抽出来：
+//   ① 现在的判据在 `attachment-view.js` 里，是"**连清单都没有**就补"——
+//      而取货成功时清单**正好被清掉**（这是设计：清掉清单和名字牌，她才好 Ctrl+A 只剪走真文件）。
+//      于是"取完货、还没剪走"的时候一打开面板，就会把名字牌又摆回去、
+//      **跟她的真文件混在一个文件夹里**，她 Ctrl+A 会把名字牌一起带走。（她已确认这是缺陷）
+//   ② 她的规矩是"**文件夹空空如也的时候才补**"，而且"**补货没成功之前，回执不许被取消**"。
+//      这两条以前散在流程里、没有一处能说清；现在收成一处纯判据，好测、也好改。
+//
+// 三个概念（她要求分开，不许再用"纸条"这个词）：
+//   · **名字牌** = `.YL` 占位符（给她看，打开没用）
+//   · **取货回执** = `shelf-taken.jsonl` 里那笔"这个文件夹被取空了"（给程序看）
+//   · **交付区** = `04_附件/<对话>/` 那个文件夹的角色
+//
+// 判据只回答两件事：**要不要补**、**能不能消回执**。它不读盘、不写盘。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ══════════════════════════════════════════════════════════════════════════════
+// 取货回执的两个阶段（2026-09-28 附件收尾 · 施工单 §4）
+//
+// 为什么要分阶段：老流程是「复制并校验 → **清货架** → 才写回执」，
+// 于是"货架已清空、回执还没写"之间存在一个**真实的窗口** —— 她这时候把 CMD 窗口关掉，
+// 就留下「**一个空货架 + 零恢复凭证**」；而下一条自动补货又明确**只认回执**，
+// 闭环就在这里断掉，那个交付区再也补不回来。
+//
+// 现在改成两阶段，并且**先写凭证、再动货架**：
+//   `pending`           = 取货已经开始、货架可能正要被清（还没确认清完）
+//   `waiting-restock`   = 货架确实清完了，就等她把真文件剪走
+//
+// 不变量（施工单 §4 原文）：
+//   **永远不允许出现"货架已空，但系统完全没有恢复凭证"。**
+//
+// 旧记录**没有 `phase` 字段**（2026-09-28 之前写的）—— 那是"取货已完成"记录，
+// 按 `waiting-restock` 解释，**不许当损坏**（施工单 §15.5）。
 const TAKE_PHASE_PENDING = 'pending';
 const TAKE_PHASE_WAITING_RESTOCK = 'waiting-restock';
 
-
-
-
-
+/**
+ * 把 `shelf-taken.jsonl` 里的一行整成判据能用的形状。认不出来的返回 null（坏行/残片不拖垮补货）。
+ * 缺 `phase` 的旧记录按 `waiting-restock` 解释（施工单 §15.5：旧记录不能当损坏）。
+ */
 function normalizeTakeReceipt(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
   const viewRel = String(entry.view_rel || '').trim();
@@ -18268,25 +18533,25 @@ function normalizeTakeReceipt(entry) {
     view_rel: viewRel,
     view_dir: viewDir,
     at: typeof entry.at === 'string' && entry.at ? entry.at : null,
-    
+    // 只认得出 pending 才算 pending；其余（含缺字段 / 写成别的值）都按"取货已完成"
     phase: entry.phase === TAKE_PHASE_PENDING ? TAKE_PHASE_PENDING : TAKE_PHASE_WAITING_RESTOCK,
     copied: Number.isFinite(copied) ? copied : null,
     unavailable: Number.isFinite(unavailable) ? unavailable : null,
   };
 }
 
-
+/** 回执指向哪个交付区（相对路径优先）。同一个交付区多行要能折叠成一行。 */
 function takeReceiptKey(receipt) {
   return String(receipt?.view_rel || receipt?.view_dir || '').replace(/\\/g, '/').replace(/\/+$/, '');
 }
 
-
-
-
-
-
-
-
+/**
+ * 同一个交付区可能有两行（先一行 pending，清完货架再补一行 waiting-restock）——
+ * **只认最新那一行**。
+ *
+ * 为什么不是"看见 pending 就当取货中"：正常取货完成会写第二行，
+ * 那之后那条 pending 已经是历史；把它当成"取货中"会让一个已经取完的货架永远不补。
+ */
 function collapseTakeReceipts(entries = []) {
   const order = [];
   const byKey = new Map();
@@ -18297,24 +18562,24 @@ function collapseTakeReceipts(entries = []) {
     if (!key) continue;
     const previous = byKey.get(key);
     if (!previous) { order.push(key); byKey.set(key, receipt); continue; }
-    
+    // `at` 是 ISO 串，字典序就是时间序；两边都没有 `at` 时按"文件里越靠后越新"
     const newer = (receipt.at && previous.at) ? receipt.at >= previous.at : true;
     if (newer) byKey.set(key, receipt);
   }
   return order.map((key) => byKey.get(key));
 }
 
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * @param {object} p
+ * @param {boolean} p.hasReceipt       挂着一笔取货回执吗（**没有回执就不看** —— 这条挡住了全库体检）
+ * @param {string} p.receiptPhase      这笔回执处在哪一阶段（`pending` / `waiting-restock`）
+ * @param {number|null} p.folderEntryCount  那个交付区现在有几个条目（null = 查不出来）
+ * @param {string|null} p.folderReason 那次数条目的结果原因（`ok` / `directory-missing` / …）
+ * @param {boolean|null} p.shelfIndexPresent 我们的**清单**还在不在（true = 货架还完整）
+ * @param {boolean} p.entryDetached    账本里这条对话是不是已经记过"她删掉了货架"（裁定一）
+ * @param {boolean} p.lastRestockFailed 上一次补货是不是失败了
+ * @returns {{action:'skip'|'restock'|'cancel-receipt', reason:string}}
+ */
 function decideRestock({
   hasReceipt = false,
   receiptPhase = TAKE_PHASE_WAITING_RESTOCK,
@@ -18324,25 +18589,25 @@ function decideRestock({
   entryDetached = false,
   lastRestockFailed = false,
 } = {}) {
-  
+  // 没有回执 → 连看都不看。这是"绝不做全库体检"那条规矩的落点。
   if (!hasReceipt) return { action: 'skip', reason: 'no-receipt' };
   if (lastRestockFailed) return { action: 'skip', reason: 'last-attempt-failed' };
-  
-  
-  
-  
+  // ⚠️ 她 2026-09-17 裁定一（2026-09-18 接上）：**文件夹整个不见了** ≠ "里面什么都没有"。
+  //   剪走（文件夹还在、里面空了）= 她还要用 → 补；
+  //   整个删掉（`directory-missing`）= 她不要这个绑定关系了 → **不补**，并且由附件线清掉引用关系。
+  //   以前把这两种当成同一件事（`count = 0`）→ 她删一次、它就长回来一次，跟她打架。
   if (entryDetached) return { action: 'skip', reason: 'shelf-removed-by-user' };
   if (folderReason === 'directory-missing') return { action: 'skip', reason: 'shelf-removed-by-user' };
   if (folderEntryCount === null || folderEntryCount === undefined) {
-    
+    // 查不出来就**别补**（宁可晚一轮，也不许把东西摆进她还没剪走的文件夹里）
     return { action: 'skip', reason: 'cannot-tell-if-empty' };
   }
-  
-  
-  
-  
-  
-  
+  // ── 取货还没走完（pending）：先问"货架是不是还完整"（施工单 §4 的恢复规则）──────────
+  //   交付区**是空的** → 货架当然不可能还完整 → 取货其实已经完成、只是凭证没推进 → 补；
+  //   里面有东西、**清单还在** → 「清货架」那一步根本没跑到 → 取货没完成、货架毫发无损
+  //                            → **安全撤销 pending**（撤销不会丢任何东西）、也不补；
+  //   里面有东西、**清单没了** → 那是她的真文件（可能还没剪走）→ 等，凭证留着；
+  //   清单在不在**查不出来** → 判断不了 → 保留凭证，不假装成功。
   if (receiptPhase === TAKE_PHASE_PENDING) {
     if (Number(folderEntryCount) === 0) return { action: 'restock', reason: 'take-finished-folder-empty' };
     if (shelfIndexPresent === true) return { action: 'cancel-receipt', reason: 'take-not-finished' };
@@ -18353,40 +18618,40 @@ function decideRestock({
   return { action: 'restock', reason: 'folder-empty' };
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * 这笔回执**能不能消掉**。
+ *
+ * 两条规矩要分开（别混成一条）：
+ *   · `restock` —— 她的铁律："**补货没成功之前，回执不许被取消**" → 只有确实补成功了才消；
+ *   · `cancel-receipt` —— 货架**还完整**（清单还在）说明取货根本没发生 → 这张凭证是空账，
+ *     撤销它**不会丢任何东西**（施工单 §4："货架仍完整：认为取货未完成，安全撤销 / 归零 pending"）。
+ *
+ * @param {object} p
+ * @param {string} p.action    decideRestock 给出的 action
+ * @param {boolean} p.succeeded 这次补货真的成功了吗
+ */
 function shouldConsumeReceipt({ action = 'skip', succeeded = false } = {}) {
   if (action === 'cancel-receipt') return true;
   return action === 'restock' && succeeded === true;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * 「这个交付区现在是什么样」—— 补货判据要问的那一句。
+ *
+ * 返回 { count, reason, shelf_index_present }：
+ *   · count = 条目数（**0 才是"剪走了"**）
+ *   · count = **null 表示"不知道"** —— 判据会因此**不许补货**（宁可晚一轮，
+ *     也不许把名字牌摆进她还没剪走的文件夹里）
+ *   · shelf_index_present = **我们的清单还在不在**（`true` = 货架还完整）。
+ *     清货架那一步会把清单删掉，所以"清单还在"就等于"取货没走完"。
+ *     不传 `indexNames` 时如实交 `null`（不知道），**绝不当成"不在"**。
+ *
+ * 三种"查不出来"要分得开（都返回 null，但 reason 不同，好在日志里说清）：
+ *   `no-directory`（没给路径）/ `io-cannot-list-dir`（这个 io 没这能力）/ `list-failed`（读挂了）
+ *
+ * 一种"文件夹没了"：`directory-missing` —— 文件夹整个不在了。**注意它不是"空了"**：
+ *   按她 2026-09-17 裁定一，"整个删掉" = 她不要这个绑定关系了 → 判据（decideRestock）会因此**不补**。
+ */
 async function deliveryAreaEntryCount({ io = null, directory = '', indexNames = [] } = {}) {
   const dir = String(directory || '').replace(/\\/g, '/').replace(/\/+$/, '');
   if (!dir) return { count: null, reason: 'no-directory', shelf_index_present: null };
@@ -18501,40 +18766,40 @@ module.exports = { sweepShelves, sweepOneShelf, sweepIsGenerated, sweepLeaf, SWE
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// shelf-tidy.js — **货架收尾**：把货架里"我们自己留下的垃圾"清掉、把"打不开的真文件副本"补上名字
+//
+// 她 2026-09-17 的规矩（两次都说过）：
+//   ① 「不能是 FILE 那种乱七八糟的东西」——`file_0000…` 那种没后缀、双击打不开的，不许留在她眼前；
+//   ② 「一定是你这个代码有的功能，而不是说你把这个文件库做好看了」——所以这件事必须是**产品能力**：
+//      任何人打开自己的库都会自动做一遍，而不是我去手工整理某一个库。
+//
+// 她在真机上看到的两种尾巴（`katex公式修改` 只读盘账，2026-09-17）：
+//   · `04_附件/未归类/小说三工作台__0b5478/` 里 9 个 `file_…_gizmo_id=….YL.bak` —— **名字牌的旧备份**，
+//     2.9.85 那个年代留下的；她 Ctrl+A 剪货时会连它们一起剪进去（纯垃圾）。
+//   · `04_附件/项目/视频制作/SP Ep7 正片文案制作__c129a8/file_000000001e0081fdb98f2622ec817b3d`
+//     —— **一个真文件副本，名字没后缀**（186245 字节，内容就是库里那份 `26142.jpg`，大小一样），
+//     双击打不开。它是"当年取货时复制出来的旧名字副本"，比本体改名早。
+//
+// 两条硬规矩：
+//   ① **只碰我们自己生成的东西**：`.YL` / `00 附件清单.json` / `01 取回全部附件.cmd` 的 `.bak` 与 `.tmp`。
+//      货架**外面**的 `.bak`（比如账本 `attachments.json.bak` —— 那是断电保命用的）一个都不许碰。
+//   ② **补后缀只改名、不动内容**：而且名字**只照货架清单里那件附件的 `materialized_name`**（取货时就该叫这个），
+//      认不出是哪件、或者目标名已经被占了 → **原样不动**、如实报出来（宁缺勿错）。
 
 const { ATTACHMENT_INDEX_FILE } = require('./attachment-view');
 
-
-
-
-
-
-
+/* ⚠️ 2026-09-30（她定的 §V5）：附件那一层的目录名**只在一处定义**（layer-numbering）。
+   ⚠️ 2026-10-01 更正：这里原来拿的是 **DEFAULT_LAYER_DIRECTORIES.attachments**（默认那个 `04_附件`），
+   然后用 `parts.indexOf('04_附件')` 去找 —— 她把层号重排过（比如四层全开 → 附件是 `05_附件`）之后，
+   `indexOf` **永远找不到**，于是货架里所有文件都被判成"不在交付区"（收尾这一步等于静默不做）。
+   现在改成问**唯一那一处认层**的判据 `layerFromDirectory`（它本来就认得 `04_附件` / `05_附件` /
+   `04_附件（冻结）` 各种写法）—— 一处判据，绝不在这儿再拼一个目录名。 */
 const { layerFromDirectory } = require('./layer-numbering');
 const ATTACHMENT_CMD_FILE = '01 取回全部附件.cmd';
-
+// 「我们自己生成的备份/临时文件」——只有这三类允许删
 const OUR_BACKUP = /^(?:00 附件清单\.json|01 取回全部附件\.cmd|.+\.YL)\.bak$/i;
 const OUR_TEMP = /\.tmp$/i;
-
+// 「看着就是打不开的真文件」：平台 id 当名字，或者压根没有后缀
 const PLATFORM_ID_NAME = /^file_[0-9a-f]{8,}/i;
 const HAS_EXTENSION = /\.[A-Za-z0-9]{1,8}$/;
 
@@ -18542,16 +18807,16 @@ function normalizePath(value) { return String(value || '').replace(/\\/g, '/').r
 function basenameOf(value) { return normalizePath(value).split('/').filter(Boolean).at(-1) || ''; }
 function dirnameOf(value) { const parts = normalizePath(value).split('/').filter(Boolean); parts.pop(); return parts.join('/'); }
 
-
-
-
+// 「这个文件在不在某个交付区里」——判据是路径里出现过 `04_附件`，而且它下面至少还套着 `<对话>/` 那一层。
+// 两个视图都覆盖：`04_附件/<分类…>/<对话>/x` 与 `10_项目/<项目名>/04_附件/<对话>/x`。
+// ⚠️ 货架**外面**的东西（尤其 `90_工程文件/.ai-chat-flow/*.bak`）永远不算 —— 账本备份是保命的。
 function isInsideDeliveryArea(path) {
   const parts = normalizePath(path).split('/').filter(Boolean);
-  
-  
+  // ⚠️ 用**认层**那处判据（layerFromDirectory）找附件那一层，不再拿一个写死的目录名去 indexOf：
+  //   她重排过层号之后（附件 = 0(N+1)）那个写死的名字就找不到了。
   const at = parts.findIndex((part) => layerFromDirectory(part)?.layer === 'attachments');
   if (at < 0) return false;
-  const depthBelowRoot = parts.length - 1 - (at + 1); 
+  const depthBelowRoot = parts.length - 1 - (at + 1); // 文件本身不算，看它父亲那层
   return depthBelowRoot >= 1;
 }
 
@@ -18562,7 +18827,7 @@ function looksUnopenableName(name) {
   return !HAS_EXTENSION.test(value);
 }
 
-
+// 纯计划：给定"库里所有路径"，挑出该清的和该改名的（不读盘、不写盘）
 function planShelfTidy({ paths = [] } = {}) {
   const backups = [];
   const junkFiles = [];
@@ -18571,7 +18836,7 @@ function planShelfTidy({ paths = [] } = {}) {
     if (!path) continue;
     const name = basenameOf(path);
     if (!name) continue;
-    
+    // ⚠️ `.YL` 名字牌**不是真文件**，绝不参与"补后缀"
     if (/\.YL$/i.test(name)) {
       if (isInsideDeliveryArea(path) && (OUR_BACKUP.test(name) || OUR_TEMP.test(name))) backups.push(path);
       continue;
@@ -18584,7 +18849,7 @@ function planShelfTidy({ paths = [] } = {}) {
   return { backups, junkFiles };
 }
 
-
+// 从名字里挖出平台文件 id（`file_000000001e0081fdb98f2622ec817b3d`）
 function platformIdInName(name) {
   const match = String(name || '').match(/(file_[0-9a-f]{8,})/i);
   return match ? match[1].toLowerCase() : null;
@@ -18595,10 +18860,10 @@ function platformIdInAttachmentId(attachmentId) {
 }
 function decodeSafe(value) { try { return decodeURIComponent(value); } catch { return value; } }
 
-
-
-
-
+// 给一个"打不开的真文件副本"找它到底是清单里哪件附件：
+//   ① 名字里带平台 id 且清单里某件附件的 id 里也有同一个 id → 就是它（最硬的证据）
+//   ② 否则按**大小**认：清单那件附件的 size_bytes 跟磁盘上一模一样 → 只有一个候选才算
+//   ③ 两条都不成立 → null（**不动**，如实报）
 function matchAttachmentForJunkFile({ name, size, manifest } = {}) {
   const rows = Array.isArray(manifest?.attachments) ? manifest.attachments : [];
   const wantedId = platformIdInName(name);
@@ -18616,8 +18881,8 @@ function matchAttachmentForJunkFile({ name, size, manifest } = {}) {
   return { row: null, how: 'no-match' };
 }
 
-
-
+// 目标名字：优先清单里的 `materialized_name`（取货时就该叫这个）；没有就用 `display_name`。
+// 仍然没有后缀 → 从本体 (`canonical_path`) 的后缀兜；再没有就**不改**（绝不瞎编后缀）。
 function targetNameForRow(row) {
   const candidates = [row?.materialized_name, row?.display_name].map((v) => String(v || '').trim()).filter(Boolean);
   for (const name of candidates) if (HAS_EXTENSION.test(name)) return name;
@@ -18638,15 +18903,15 @@ async function statOrNull(io, path) {
   try { return await io.stat(path); } catch { return null; }
 }
 
-
-
-
-
-
-
-
-
-
+/**
+ * 真做一遍：① 删我们自己生成的 `.bak`/`.tmp`；② 打不开的真文件副本按清单里的名字改好。
+ * **永不抛**；数目如实报；一条失败不拦别的。
+ *
+ * @param {object}   p
+ * @param {object}   p.io       必需
+ * @param {string[]} [p.paths]  已经列好的全库路径（不给就自己 `listPaths()`，代价大，尽量由调用方给）
+ * @returns {Promise<object>} { checked, backups_removed, renamed, skipped, failed, ... }
+ */
 async function tidyShelves({ io, paths = null, onProgress = async () => {}, now = () => new Date().toISOString() } = {}) {
   const empty = { checked: 0, backups_removed: 0, renamed: 0, skipped: [], skipped_count: 0, failed: [], failed_count: 0, moved: [], changed: false };
   if (!io) return { error: 'no-io', ...empty };
@@ -18661,13 +18926,13 @@ async function tidyShelves({ io, paths = null, onProgress = async () => {}, now 
   let backupsRemoved = 0;
   let renamed = 0;
 
-  
+  // ① 清我们自己的备份（只在交付区里；`.YL` 名字牌、清单、取货命令的 `.bak`/`.tmp`）
   for (const path of plan.backups) {
     try { await io.remove(path); backupsRemoved += 1; }
     catch (error) { failed.push({ path, reason: String(error?.message || error) }); }
   }
 
-  
+  // ② 打不开的真文件副本 → 按货架清单里的名字补上
   const byDirectory = new Map();
   for (const path of plan.junkFiles) {
     const dir = dirnameOf(path);
@@ -18694,7 +18959,7 @@ async function tidyShelves({ io, paths = null, onProgress = async () => {}, now 
       try {
         const bytes = await io.read(path);
         await io.write(target, bytes);
-        
+        // 写新 → 读回核对大小 → 才删旧（照库里"动真文件"那条老规矩，只是这里没有账本要落）
         const readback = await statOrNull(io, target);
         const expected = stat?.size ?? (bytes?.byteLength ?? 0);
         if (readback && Number(readback.size) !== Number(expected)) {
@@ -18752,42 +19017,42 @@ module.exports = {
 },
 "src/library/takeover-rules-guard.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// takeover-rules-guard.js — 接管旧库时**保住你已经生效的分类规则**（2026-09-29 补 2.9.85 的缺口）
+//
+// 她的口径（2026-09-16 拍板，写进 AGENTS.md 的硬规矩）：
+//   **「2.9.85 有的功能，3.0 必须都要有。」**
+// 2.9.85 有而 3.0 没有的，查实只剩这一条（另一条"按本地风险分批同步"是同一行为的另一种写法，不补）。
+//
+// 2.9.85 原文保护的就**一样东西** —— 分类规则那个文件：
+//   `isUserManagedConfigTarget2984(p) { return p === SHARED_RULES_PATH; }`
+//   它的规矩：接管/升级撞到"你现在生效的那份配置" → **绝不覆盖**：
+//     ① 保留现在生效那份   ② 把要搬进来那份**备份**起来   ③ **记一条待你决定**
+//
+// ⚠️ 3.0 现状（2026-09-29 逐行查实，不是从文档抄的）：
+//   **① 已经有了** —— `library-takeover.js` 里写的是 `if (!hasCurrent)` 才写规则，
+//     也就是说"当前已经有规则"时它会**跳过**，不会覆盖。（这条判据一个字都不许改。）
+//   **缺的是 ②③**：旧库那份规则被**无声无息地丢掉** —— 没备份、没留痕、你事后想看想挑都没有入口。
+//   所以这个模块**只补后半截**，"保不保护"那部分不碰。
+//
+// 命名（她 2026-09-29 的要求："你要把这个主语和宾语、把这个名词给我讲清楚"）：
+//   这个功能作用的对象就是**分类规则**，所以它在界面上叫「**分类规则保护**」。
 
 const { META_ROOT } = require('../storage/meta-paths');
 
-
-
+// 两条新路径。按 meta-paths 自己的规矩（L29-38）：路径的"真身"长在**用它的那个模块**里，
+// 从导出的 META_ROOT 接出去 —— 不许在别的文件里出现 `.ai-chat-flow` 字面量。
 const TAKEOVER_CONFLICTS_PATH = `${META_ROOT}/takeover-conflicts.jsonl`;
 const TAKEOVER_BACKUP_ROOT = `${META_ROOT}/takeover-backups`;
-
+// 一笔记录最多留这么多（跟 pdf-view-failures 一个规矩：这是"留痕"，不是账本）
 const CONFLICT_KEEP_MAX = 200;
 
 const KIND_CLASSIFICATION_RULES = 'classification-rules';
 
-
-
-
-
-
+// 你这份规则"算不算有效"：四样里有任意一样就算。
+// ⚠️ **四样**不是我定的 —— 是照姊妹实现 `runtime/chatgpt-migration.js` 的 `migrateLegacyRules`（L146）
+// 对齐的（那边数的是 rules / conversation_overrides / ignored_folders / **ignored_title_formats** 四样）。
+// 原来这里（和 library-takeover 里那份 hasCurrent）只数三样 —— 漏掉 `ignored_title_formats`：
+// 她唯一配过"忽略的标题格式"时会被判成"你没有规则"，而 `writeRules` 是**整份覆盖** → 那一样被无声丢掉。
 function rulesKindsPresent(state) {
   const kinds = [];
   if ((state?.rules || []).length) kinds.push('rules');
@@ -18797,7 +19062,7 @@ function rulesKindsPresent(state) {
   return kinds;
 }
 
-
+// 判据只有这一处（纯函数，测试只测它）
 function decideRulesTakeover({ current = null, legacyRules = null } = {}) {
   if (!legacyRules) {
     return { action: 'nothing-to-take', kinds: [], legacy_rule_count: 0, reason: '旧库里没有自命名规则，没什么要接的。' };
@@ -18820,7 +19085,7 @@ function decideRulesTakeover({ current = null, legacyRules = null } = {}) {
   };
 }
 
-
+// 备份文件名带时间戳：**永不覆盖已有备份**（重复接管也不会把上一份冲掉）
 function backupFileName(now) {
   const stamp = String(now || '').replace(/[:.]/g, '-').replace(/[^0-9A-Za-z-]/g, '');
   return `classification-rules-${stamp || 'unknown-time'}.json`;
@@ -18830,7 +19095,7 @@ function conflictRecord({ decision, now, activeRevision = null, backupPath = nul
   return {
     schema_version: '1.0',
     kind: KIND_CLASSIFICATION_RULES,
-    
+    // 等她决定：留着现在这份，还是换回旧库那份
     status: 'pending',
     action: decision?.action || 'unknown',
     detected_at: now || null,
@@ -18847,7 +19112,7 @@ function encodeJsonl(record) {
   return `${JSON.stringify(record)}\n`;
 }
 
-
+// 追加一笔记录（最多留 CONFLICT_KEEP_MAX 行）；**读坏了绝不许抛** —— 留痕失败不能拦下接管
 async function appendConflict(io, record) {
   let text = '';
   try {
@@ -18855,15 +19120,15 @@ async function appendConflict(io, record) {
   } catch { text = ''; }
   const kept = text.split('\n').filter((line) => {
     if (!line.trim()) return false;
-    try { JSON.parse(line); return true; } catch { return false; }   
+    try { JSON.parse(line); return true; } catch { return false; }   // 坏行丢掉：一行读不动不许把整份留痕作废
   }).slice(-(CONFLICT_KEEP_MAX - 1));
   kept.push(JSON.stringify(record));
   await io.write(TAKEOVER_CONFLICTS_PATH, `${kept.join('\n')}\n`);
   return TAKEOVER_CONFLICTS_PATH;
 }
 
-
-
+// 接管时撞到你已有的规则：备份旧库那份 + 记一条待你决定。
+// 返回 { action, backup_path, conflicts_path }；任何一步失败都**不抛**（留痕失败不许拦下接管）。
 async function guardRulesTakeover({
   io,
   current = null,
@@ -18880,7 +19145,7 @@ async function guardRulesTakeover({
     backupPath = `${TAKEOVER_BACKUP_ROOT}/${backupFileName(at)}`;
     await io.write(backupPath, `${JSON.stringify(legacyRules, null, 2)}\n`);
   } catch {
-    backupPath = null;   
+    backupPath = null;   // 备份不成也要把这一笔记下来（如实说没备成）
   }
   let conflictsPath = null;
   try {
@@ -18913,40 +19178,40 @@ module.exports = {
 
 'use strict';
 
+// view-dispatcher.js — **调度层的入口**：由账本驱动，把附件视图铺好
+//
+// 为什么要有它（她 2026-09-16 拍的"三条线分家"）：
+//   现在"铺货架"这件事**长在对话线上** —— 每存一条对话，保存流程里顺手刷一次它的货架
+//   （`src/assets/asset-engine.js`）。于是：
+//     · 附件那边的毛病能把保存拖下水（最近十几个版本里有九个 bug 是附件引起的）
+//     · 想单独修附件那一层，就得动保存那条最要紧的路
+//   分家的做法是：**对话线只写四层 + 账本**；铺视图这件事由**调度层**在**对话线跑完之后**
+//   自己看着账本干。判断标准（她给的）：把附件线整个拆掉，对话线还能自己跑完、并敢说"我完整了"。
+//
+// 这一层的三条纪律：
+//   ① **只铺视图**：不写对话、不碰 `20_文件库` 的本体、不删任何东西。
+//   ② **永远不抛**：它是"跑在对话线后面的一段活"，它失败**不许影响已经存好的正文**。
+//      失败的如实进 `failed`（带对话和原因）—— 不许静默（今天 PDF 那件事的病根形状）。
+//   ③ **按批次来，不许全库扫**：只处理**这一趟真的动过**的那几条对话
+//      （她真机 12000+ 条路径，"每次全库扫"是她 2026-09-15 明令禁止的事）。
+//
+// ✅ 这个模块**已经接线**（2026-09-16 起）：所有保存入口共用的那个漏斗
+//    （`runtime/platform-sync.js` 的 `runPlatformNormalSyncOnHandle`）在对话线跑完之后调它；
+//    `assets/local-repair-once.js` 第一次打开库那一趟的"刷货架"也走 `refreshAttachmentViewsForRelations`。
+//    ⚠️ 老注释曾写"还没接线"——那是接线之前的话，别照着它去重复接一遍。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/**
+ * 给这一批对话铺附件视图（两个交付区：自己命名的分类那份 + 项目视图第 5 层那份都由
+ * `refreshAllAttachmentViewsForEntry` 负责，并且**只补缺的**）。
+ *
+ * @param {object}   p
+ * @param {object}   p.io                必需
+ * @param {object}   p.index             账本（拿交付区路径用）
+ * @param {object}   p.registry          附件关系账本（没有活跃关系就不该有货架）
+ * @param {string[]} p.conversationUids  **这一趟动过的**那几条对话（空数组 = 什么都不做）
+ * @param {Function} p.onProgress        进度（写给任务日志/面板）
+ * @returns {Promise<object>} 数目如实报，永不抛
+ */
 async function dispatchViewsForConversations({
   io,
   index = null,
@@ -18968,25 +19233,25 @@ async function dispatchViewsForConversations({
   const { refreshAllAttachmentViewsForEntry, attachmentViewPathsForEntry, ATTACHMENT_INDEX_FILE } = require('./attachment-view');
   const { deliveryAreaEntryCount } = require('./restock-decision');
   const { isAttachmentViewDetached } = require('../assets/attachment-detach');
-  
-  
-  
-  
-  
+  // ⚠️ 全库路径**这一批只列一次**（2026-09-16 测试抓到的）：
+  //   `refreshAllAttachmentViewsForEntry` 不传 existingPaths 时，内部会自己 `io.listPaths()` ——
+  //   也就是说**每铺一条对话就扫一次全库**。她真机 12000+ 条路径，
+  //   一批 40 条 = 走 40 遍全库（`attachment-view.js` 第 337 行早就写过这是 O(N²)，专门留了 existingPaths 这个口子）。
+  //   所以这里扫**一次**、传给每一条。
   let existingPaths = [];
   try { existingPaths = typeof io.listPaths === 'function' ? await io.listPaths() : []; }
   catch { existingPaths = []; }
   const deferReasons = new Map();
-  
-  
-  
-  
-  
-  
+  // 🛑 闸门（2026-09-16 夜补的，**没有它不许接线**）：
+  //   调度层如果无条件铺，就会把名字牌**摆进她还没剪走的文件夹** —— 那正是这一整轮要修的那个缺陷。
+  //   判据按**交付区目录**逐个下（复用 restock-decision，不许另写一套）：
+  //     · 查不出来空不空（count=null）→ 跳过（"不知道"不是"空"）
+  //     · 有东西、**没有我们的清单** → 跳过（她取完货还没剪走）
+  //     · 空的 / 有东西且有清单 → 可以铺（有清单的那种重写也无害：内容一样）
   for (const uid of uids) {
     const entry = index?.conversations?.[uid] || null;
-    
-    
+    // 🛑 她 2026-09-17 裁定一（2026-09-18 接上）：她把整个货架文件夹删掉过 → **一个字都不许写**。
+    //   否则就是"她删一次、它长回来一次"，跟她打架。她要的话，重新保存这条对话（或点重建全部货架）就会清掉那笔标记。
     if (isAttachmentViewDetached(entry)) {
       deferReasons.set(uid, { directory: null, reason: 'shelf-removed-by-user' });
       continue;
@@ -19007,7 +19272,7 @@ async function dispatchViewsForConversations({
     position += 1;
     const blocked = deferReasons.get(uid);
     if (blocked) {
-      
+      // 一个字都不许写 —— 回执要留着（她剪走之后下一轮才铺）
       skipped.push({ conversation_uid: uid, reason: blocked.reason, directory: blocked.directory, area_reason: blocked.area_reason || null });
       continue;
     }
@@ -19019,7 +19284,7 @@ async function dispatchViewsForConversations({
         skipped.push({ conversation_uid: uid, reason: one?.skipped?.[0]?.reason || one?.reason || 'not_refreshed' });
       }
     } catch (error) {
-      
+      // ② 永远不抛：调度层失败不许影响已经存好的正文
       failed.push({ conversation_uid: uid, reason: String(error?.message || error) });
     }
   }
@@ -19066,6 +19331,7 @@ const { serializeStandardConversation, renderStandardMarkdown } = require('../re
 const { getDirectoryHandleAt } = require('../storage/browser-fs');
 const { INDEX_PATH, pathFromIndex, normalizePath, writeFolderState, folderRootFor, rootForKind, trackedFolderKinds } = require('./local-audit');
 
+// 「原名映射账」：本地改名时记一笔"网页原名 → 本地名"（冻结基线 02 §6）
 const { recordLocalRename, renameForUid } = require('../library/rename-map');
 const { loadIdentityIndex } = require('../identity/index-migration');
 const { ensureIndexShape, resolveConversationUid } = require('../identity/conversation-identity');
@@ -19081,8 +19347,12 @@ function normalizeFolder(value){ return String(value||'').replace(/\\/g,'/').rep
 
 
 
+// 老格式（2.9.85）落位时用：整份原样序列化，**不做任何字段映射**。
+// 2.9.85 的字段清单见冻结规范 基线01 §1.1（顶层还有 project_memberships / export_revision 等），
+// 一个都不许丢，所以只能"读进来只改 classification 再原样写回"。
 function stringifyPreservingLegacy(conversation){ return JSON.stringify(conversation,null,2); }
 
+// 只为"老格式 + Markdown 恰好缺失"这一种情况兜底：用 JSON 自己的正文渲染，不凭空造内容。
 function renderLegacyMarkdown(conversation){
   const title=String(conversation?.title||'未命名对话');
   const lines=[`# ${title}`,''];
@@ -19130,12 +19400,15 @@ async function removeBestEffort(io,paths){ for(const p of [...new Set((paths||[]
 
 
 
+// 「这个货架里的东西是不是都是我们自己生成的」—— 收掉旧货架目录之前必须问这一句。
+//   只有名字牌（.YL）/ 清单 / 取回命令 / 我们自己的备份与临时文件，才允许连目录一起收；
+//   里面只要还摆着**她没剪走的真文件**，就一个字节都不许动（3.0.79 为项目视图定的同一条规矩）。
 const OUR_SHELF_EXACT = new Set(['00 附件清单.json','00_附件索引.json','01 取回全部附件.cmd']);
 function isOurShelfMember(name){
   const leaf=String(name||'').split('/').at(-1)||'';
   if(OUR_SHELF_EXACT.has(leaf))return true;
-  if(/\.YL$/i.test(leaf))return true;              
-  if(/\.(bak|tmp)$/i.test(leaf))return true;       
+  if(/\.YL$/i.test(leaf))return true;              // 名字牌（占位符，不是真文件）
+  if(/\.(bak|tmp)$/i.test(leaf))return true;       // 我们自己留下的备份 / 临时件
   return false;
 }
 async function reapEmptyShelfDirectory({io,directory}){
@@ -19168,6 +19441,8 @@ function syncEntryPaths(entry, updates = {}){
 
 
 
+/* 「这一层的路径，新账本里该写什么」——**唯一一处判据**（她 2026-10-01 定的"JSON/Markdown/PDF/Word 同级"）。
+       搬 / 删 / 恢复三条路都走这一处，不许各写一份。 */
 function ledgerPathForLayer({ target, entry, kind, moved = null }) {
   if (!target || !target[kind]) return pathFromIndex(entry, kind) || null;
   return moved || null;
@@ -19215,6 +19490,9 @@ async function copyAttachmentViewToTarget({io,entry,targetDirectory,candidateDir
   
   
   
+  // 清掉"同一对话在别的目录留下的附件清单副本"。两代名字都要清：
+  // 当前是 `00 附件清单.json`，老库是 `00_附件索引.json`——只清旧名的后果（2026-09-15 扫描发现）：
+  // 当前库里那些重复的新名清单**永远不会被清理**，文件夹里会留两套。
   const duplicateIndexes=[...new Set((candidateDirectories||[]).map(normalizePath).filter((path)=>path&&path!==target).flatMap((path)=>[`${path}/00 附件清单.json`,`${path}/00_附件索引.json`]))];
   if(!source)return{path:target||null,cleanup:duplicateIndexes};
   if(!target||source===target)return{path:source,cleanup:duplicateIndexes};
@@ -19298,11 +19576,15 @@ async function acceptLocalRenames({io,conversationId,change,now=()=>new Date().t
       }
     }
   }
+    
+    // 本地名从"新文件名的主干"里取（`名字__id.md` → `名字`）——这是她改的名字
   if(!changed)return entry;
   entry.local_leaf_names=localLeafNames;
   entry.local_name_state={...(entry.local_name_state||{}),accepted_at:now(),source:'explorer'};
   
   
+  // 冻结基线 02 §6：**记原名映射**（"网页上原来叫 A → 本地被你改成 B"，长期保留）。
+  // remote_title 取"上一次记的网页名"优先，其次才是当前的 entry.title（entry.title 可能已经被上一轮改成本地名了）。
   if(localTitle){
     try{
       const prior=await renameForUid({io,uid});
@@ -19321,6 +19603,11 @@ async function acceptLocalRenames({io,conversationId,change,now=()=>new Date().t
 
 
 
+// 把"一件附件的手动来源"记进账本 —— **两条路共用这一处**（2026-09-18 拆出来）：
+//   ① 她在库里替换/放入了文件（`ingestManualAttachmentFile`：从库里某个路径读）
+//   ② **她把自己下载下来的文件"交给"插件**（`registerManualAttachment`：字节是浏览器给的，
+//      **根本没有库内路径可读** —— 这就是"发身份牌"那条路，见 `assets/manual-claim.js`）
+// 两件事必须一模一样：算内容指纹、本体落 `20_文件库`（写后读回核对）、账本记 content 并挂到那件 asset 上。
 async function ingestManualAttachmentBytes({io,registry,attachmentId,bytes,preferredFilename='',now=()=>new Date().toISOString(),cryptoImpl=globalThis.crypto}={}){
   if(!io||typeof io.write!=='function')throw new Error('io.write required');
   if(!registry?.assets?.[attachmentId])throw new Error(`attachment asset not found: ${attachmentId}`);
@@ -19354,6 +19641,13 @@ async function verifiedHumanVersionPath(io,path,sha256){
 
 
 
+// ── 关系变化落账：`relation-add` 与 `relation-delete` **对称**（2026-09-28 附件收尾 · 施工单 §5）
+//
+// 为什么单独抽成一个纯函数（只动传进来的 registry，不读盘、不写盘）：
+//   施工单 §16-B 要验六件事 —— 删一个 `.YL`、加一个合法 `.YL`、重复加要幂等、
+//   附件 id 不存在时**不许猜**、引用损坏要进待处理、关系状态要和 entry summary 一致。
+//   而 `settleAttachmentLocalChanges` 要一整座资料库夹具才跑得起来：
+//   判据和落账混在一起，这几条就没人测得动（这个项目吃过"守卫只能按文本读、于是静默失效"的亏）。
 function applyAttachmentRelationChanges({registry,conversationUid,relationChanges=[],now=()=>new Date().toISOString()}={}){
   const uid=String(conversationUid||'');
   const unresolved=[];
@@ -19364,10 +19658,14 @@ function applyAttachmentRelationChanges({registry,conversationUid,relationChange
     const changeType=String(relationChange?.type||'');
     const attachmentId=String(relationChange?.attachment_id||'');
     
+    // 没有 attachment_id 就没法唯一识别 —— 不动账本（**不猜**，也不当成"删掉了"）
     if(!attachmentId)continue;
     
     
     
+    // 关系键只认 `attachment-core.relationKey()` 这一处定义。
+    // （以前这里手拼过一份 `${uid}|${id}`，而扫描端是按同一个形状反推的 ——
+    //   两处各拼一次就有对不上的风险，收成一处调用更稳。）
     const key=relationKey(uid,attachmentId);
     if(changeType==='relation-delete'){
       if(!registry.relations?.[key])continue;
@@ -19377,24 +19675,31 @@ function applyAttachmentRelationChanges({registry,conversationUid,relationChange
     }
     if(changeType==='relation-add'){
       
+      // ① 唯一性：目标附件必须**真在账本里**。不在 → 不猜、不改账本，交回上层进待处理（§5）
       if(!registry.assets?.[attachmentId]){
         unresolved.push({conversation_uid:uid,attachment_id:attachmentId,path:relationChange?.path||null,reason:'attachment-not-found'});
         continue;
       }
       const existing=registry.relations?.[key];
       
+      // ② 幂等：已经是活的就什么都不做（重复扫描不许产生第二条、也不许白刷时间戳）
       if(existing?.state==='active')continue;
       
+      // ③ 用现成的 helper 落账（不手拼第二套 schema）；显式 state:'active' = "这条关系又活了"
       upsertAttachmentRelation(registry,{conversation_uid:uid,attachment_id:attachmentId,state:'active'});
       const relation=registry.relations?.[key];
       
       
       
+      // ⚠️ helper 里写的是 `relation.recycle_reason ?? existing?.recycle_reason` ——
+      //   传 `null` 会被 `??` 穿透过去、留下旧的回收原因，所以"复活"的痕迹在这里补一次：
+      //   一条**活着**的关系不该还挂着回收原因（那条账本来是给"她删掉了"用的）。
       if(relation){relation.recycle_reason=null;relation.recycled_at=null;relation.restored_at=now();}
       changed=true;
       continue;
     }
     
+    // 认不出来的类型：不动账本（不猜）
   }
   return {changed,unresolved};
 }
@@ -19409,6 +19714,8 @@ async function settleAttachmentLocalChanges({io,conversationId,change,now=()=>ne
   let registryChanged=false;
   
   
+  // 自动落账不了的 `relation-add`（目标附件在账本里根本不存在）——
+  // **绝不替她猜一个 attachment_id**，如实交回上层进待处理（施工单 §5）。
   const unresolvedRelationAdds=[];
 
   if(attachmentRegistry){
@@ -19441,6 +19748,7 @@ async function settleAttachmentLocalChanges({io,conversationId,change,now=()=>ne
       const bytesPresent=activeAssets.filter((asset)=>asset?.content_id&&attachmentRegistry.contents?.[asset.content_id]).length;
       const actionable=activeAssets.filter((asset)=>asset?.processing_state!=='closed'&&asset?.actionable!==false).length;
       
+      // 与 asset-engine 同一规则：只要还有缺字节就不能报"完整"
       const missingBytes=activeAssets.filter((asset)=>!(asset?.content_id&&attachmentRegistry.contents?.[asset.content_id]));
       const allMissingUnavailable=missingBytes.length>0&&missingBytes.every((asset)=>attachmentPlatformUnavailable(asset));
       entry.attachment_summary={
@@ -19537,13 +19845,30 @@ async function settleAttachmentLocalChanges({io,conversationId,change,now=()=>ne
     const result=await reapEmptyShelfDirectory({io,directory});
     if(result.removed) shelfCleanup.push({directory,...result});
   }
+  
+  
+  
+  
+  // `attachment_projection_dirty` 就是"要不要重画货架"那条**现成的**信号：
+  //   `normal-sync.js` 认它（L1249 / L1293），下一趟导出会把货架按新关系重画一遍。
+  //   所以这里不在审计里顺手刷货架 —— 施工单 §5 的"如有必要刷新货架视图"由那一步承担，
+  //   而**审计要保持轻**（她真机 12000+ 条路径，在审计里逐条重写货架会把打开面板拖慢）。
   return {entry,unresolved_relation_adds:unresolvedRelationAdds,shelf_cleanup:shelfCleanup};
 }
 
 async function buildPlacementPlan({io,entry,change,targetClassification,cryptoImpl=globalThis.crypto}){
   const id=entry.conversation_id; const uid=String(entry.conversation_uid||id); const title=entry.title||'未命名对话';
   const target=conversationAssetPathsForEntry({title,conversation_id:entry.storage_id||id,classification:targetClassification,indexed:entry});
+  // ⚠️ 四层同级（冻结基线 02 §1 / §3 / §9 缺口 1）：移动必须**四层一起搬**，包括 03_PDF。
+  //   以前这里只有 raw/json/markdown 三样 → PDF 一个人留在老分类里（她真库实测 125 条归档对话就是这样），
+  //   而"恢复"那条路却带着 pdf —— 说明是漏了，不是口径。
+  //   ⚠️ 2026-10-01（四层同级那一批顺手抓到的）：`sources` 里**漏了 word 那一格** ——
+  //   下面 `sources.word` 永远是 undefined → Word 那一层**根本没被搬**（PDF 当年被留下的形状又来一遍）。
   const sources={raw:selectedObservedPath(change,'raw',entry),json:selectedObservedPath(change,'json',entry),markdown:selectedObservedPath(change,'markdown',entry),pdf:selectedObservedPath(change,'pdf',entry),word:selectedObservedPath(change,'word',entry)};
+  /* ⚠️ 2026-10-01（她定的"双路并进 / 备用电源"，随后又把适用范围讲清了；最后按她"不许莫名其妙报错"那条改）：
+     **主路**：盘上有 JSON → 照老样子读它、改"它属于哪个分类"、写回去（行为一个字不变）；
+     **备用线**：**账本里压根没有 JSON 那一格**（她"只留原始"、或这一条从没落过 JSON）→
+     并在结果里**如实标出** `json_missing_on_disk`，让"这一条少了一格"这件事能被看见。 */
   const ledgerSaidJson = Boolean(pathFromIndex(entry,'json')||entry?.paths?.json);
   const indexedJson=pathFromIndex(entry,'json');
   const jsonSource=await exists(io,sources.json)?sources.json:indexedJson;
@@ -19551,9 +19876,20 @@ async function buildPlacementPlan({io,entry,change,targetClassification,cryptoIm
   const clean=hasJsonSource?JSON.parse(decode(await io.read(jsonSource))):null;
   if(clean) clean.classification=targetClassification;
   let standard=null,jsonText=null;
+  // 本地那份 01_JSON 可能是 **2.9.85 老格式**（真机 2026-09-13：附件补齐跑到第 279/279 个对话后，
+  // 就在这里被 serializeStandardConversation 的"标准格式校验"掐断整轮）。
+  //
+  // 落位重写的本职是"把文件搬到新分类名下"，**不是**改写对话正文。
+  // 老格式所以两种错误都不能犯：
+  //   ① 直接拒绝 → 整轮死（真机就是这样，看了半天日志只有一句校验失败）；
+  //   ② 塞进 3.0 的转换器再写 → 更坏：2.9.85 的 messages 是 {role,text,files}，
+  //      没有 message_id、正文在 text 里，转换器会全部跳过，转出来 messages=[]，
+  //      等于把用户的对话**掏空**（这条是先把"能跑通"当目标时踩到的，实测 messages 变成空数组）。
+  // 所以老格式**原样保留**：只改 classification 这一个字段，其余一个字节都不动。
   if(clean){
     try{ assertStandardConversation(clean); standard=clean; }catch(error){ if(error?.name!=='StandardConversationValidationError')throw error; }
     jsonText=standard?serializeStandardConversation(standard):stringifyPreservingLegacy(clean);
+    // 写盘前先自检：不许把对话掏空、不许换 id、老格式正文要一字不差
     const check=JSON.parse(jsonText);
     if(String(check.conversation_id)!==String(clean.conversation_id))throw new Error('落位自检失败：conversation_id 变了，已拒绝写入');
     const beforeCount=Array.isArray(clean.messages)?clean.messages.length:0;
@@ -19578,6 +19914,18 @@ async function buildPlacementPlan({io,entry,change,targetClassification,cryptoIm
     item.hash=await sha256Hex(item.bytes,cryptoImpl);
     const conflict=await targetConflict(io,item.to,item.bytes,{sourcePath:item.from,kind:item.kind,cryptoImpl});
     if(conflict)conflicts.push(conflict);
+  // ⚠️ 2026-10-01（三件套）：原来这句是「无法移动：Raw 缺失，需要先显式修复缺失表示」——
+  //   "显式修复缺失表示"是行话、也没说去哪儿点。现在人话在前、出路写清（整句还会被
+  //   `runtime/error-report.js` 补上"动没动"）。
+  // ⚠️ 2026-10-01（四层同级）：下面这几处**都要先问"这一层这一趟有没有落点"**——
+  //   `target.json/markdown` 在她**关掉那一层**时是 null，照老写法直接写就是 `io.write(null, …)`
+  //   （要么当场炸、要么在库根上凭空多一个文件）。**没有落点 = 这一趟不碰它**。
+  // ⚠️⚠️ Markdown 一律**照搬磁盘上那一份**（2026-09-19 修审计 F02，P0 内容安全）。
+  //   她的 Markdown 里可能有**她自己写的人工笔记**。以前这里对"标准格式"是**从 JSON 重新渲染**：
+  //   于是"只是把这条对话换个位置"顺手把她的笔记抹掉了（审计样本里人工笔记没保住，旧 Markdown 还被删）。
+  //   落位重写的本职是**搬文件**，不是改正文 —— 老格式那条分支一直就是照搬的，现在标准格式也照搬。
+  //   只有磁盘上**本来就没有** Markdown 时才渲一份新的（那种情况下没有东西可丢）。
+  //   ⚠️ 备用线上（没有 JSON）连渲都没得渲 → **如实不渲**（`markdown_rendered:false`），绝不假装渲过。
   }
   const signature=await sha256Hex(new TextEncoder().encode(JSON.stringify({uid,targetClassification,artifacts:artifacts.map(({kind,from,to,hash})=>({kind,from,to,hash}))})),cryptoImpl);
   return {uid,title,target,sources,ledgerSaidJson,jsonSource,hasJsonSource,clean,standard,jsonText,markdownBytes,markdownRendered,artifacts,conflicts,signature};
@@ -19610,6 +19958,10 @@ async function rewriteConversationPlacement({io,index,entry,change,targetClassif
   if(plan.conflicts.length)throw placementConflictError(plan.conflicts);
   const {target,sources}=plan;
   const attachments=await copyAttachmentsToTarget({io,entry:currentEntry,targetDirectory:attachmentDirectoryFromPaths(target),attachmentMoves:change?.attachments?.moves});
+  // PDF：有就搬过去；**没有就不写路径**（账本绝不许指着一个不存在的文件 —— 那正是审计里 B2 那条）。
+  // Word（2026-10-01）：跟 PDF 同一个形状 —— 盘上有就一起搬，没有就**不写路径**。
+  // verify the two generated representations are readable before touching the index.
+  // ⚠️ **只核我们真写过的那两份**（"这一层开着、但这一趟没东西可写"时去读它 = 读一个不存在的文件）
   const attachmentCandidates=change?.major?.representations?.find((representation)=>representation?.kind==='attachments')?.candidates||[];
   const attachmentView=await copyAttachmentViewToTarget({io,entry:currentEntry,targetDirectory:target.attachments,candidateDirectories:attachmentCandidates});
   const jsonWritten=plan.artifacts.some(item=>item.kind==='json');
@@ -19637,10 +19989,20 @@ async function rewriteConversationPlacement({io,index,entry,change,targetClassif
   const committed=currentIndex.conversations?.[uid]||next;
   await removeBestEffort(io,[...attachments.cleanup,...attachmentView.cleanup]);
   const oldShelf=pathFromIndex(currentEntry,'attachments');
+  /* 搬完要删的旧文件：**只列"这一趟真有落点的那几层"**（raw + 她开着的那三层）。
+     列进去就等于"那一层明明没动，旧文件却被删了"（关层不删文件）。 */
+    /* ⚠️ 「搬过去了没有」**要按真做过的说**（B2/F13 那条老口径：账本绝不许指着不存在的文件）：
+       备用线上没有正文可写（`jsonText` 是 null）→ 那就**不写路径**，别拿"这一层开着"当成"已经写了"。 */
+  // 搬走之后**老货架那个空壳目录也要收掉**（2026-09-18 审计：cleanup 只收文件、不收目录，
+  //   全工程唯一清空壳的正则只管 `10_项目/…`，于是 `04_附件/老分类/<对话>/` 会一直留着空文件夹）。
+  //   规矩同删除那边：里面只要还有她没剪走的真文件就一个都不动，并如实报。
   const shelf_cleanup=(oldShelf&&normalizePath(oldShelf)!==normalizePath(target.attachments))
     ? await reapEmptyShelfDirectory({io,directory:oldShelf})
     : {removed:false,skipped:true,reason:'same-directory'};
   return {...committed,shelf_cleanup,body_source:plan.hasJsonSource?'json':'none',json_rewritten:Boolean(target.json&&plan.jsonText),markdown_rendered:plan.markdownRendered,json_missing_on_disk:Boolean(plan.ledgerSaidJson&&!plan.hasJsonSource),cleanup_pending:Boolean(commit.cleanup_pending),placement_plan_hash:plan.signature};
+    // 这一趟正文那一头到底做了什么 —— 如实交出去（她说的"备用电源"那条：没有 JSON 也能搬，
+    // 但要能看见"这一趟没动正文"，不许让人以为它改过）
+    // 账本说这一条有 JSON、盘上却没有（账和盘对不上）→ 这一趟照常干完，但这件事要被看见
 }
 
 function moveClassification(entry,folder,targetClassification=null,preserveClassification=true){
@@ -19705,6 +20067,10 @@ async function applyDelete({io,conversationId,change=null,deletionSource='local'
   
   
   
+  // 附件关系必须解除：删掉的对话，它名下的附件就该变成孤儿（本体留本地、不再追踪、不算未完成）。
+  // 这里以前写成"只有 entry.attachment_summary 存在时才去读账本"，
+  // 结果没有 summary 的对话删掉之后关系永远挂着 active（真机：已删除对话名下 1457 条）。
+  // 账本存在就该读，跟 summary 在不在没关系。
   const registryValue=await readJsonOptional(io,ATTACHMENT_REGISTRY_PATH);
   const attachmentRegistry=registryValue?normalizeAttachmentRegistry(registryValue):null;
   const previousClassification=entry.classification||{kind:'未归类',name:'',source:'none'};
@@ -19718,10 +20084,17 @@ async function applyDelete({io,conversationId,change=null,deletionSource='local'
   
   
   
+  // 四层一起进回收站（冻结基线 02 §2 + §9 缺口 1）。以前只有三层 → PDF 留在正常阅读层里
+  //   （她库上现成实例：已删的 DHDC 那条 53MB PDF 还在 03_PDF/项目/对话导出插件/ 下）。
+  //   ⚠️ 2026-10-01：Word 这一层也加进来（她开了这一层之后，删/归档/搬都得带上它，
+  //      不然它会一个人留在原地 —— 正是当年 PDF 那个缺口的形状）。
   for(const kind of ['raw','json','markdown','pdf','word']){
     
     
     
+    // ⚠️ 2026-10-01（四层同级）：她**关着的那一层这一趟没有落点**（`target[kind]` 是 null）→
+    //   不许往 null 上写（那要么当场炸、要么在库根上凭空多一个文件）；那一层盘上那份留在原处，
+    //   账本里原来那条路径也照旧（下面 `ledgerPathForLayer`），"上次知道它在哪"另记在 `deleted_last_known_paths` 里。
     if(!target[kind])continue;
     const candidate=(observed[kind]&&await exists(io,observed[kind]))?observed[kind]:((oldPaths[kind]&&await exists(io,oldPaths[kind]))?oldPaths[kind]:null);
     if(!candidate)continue;
@@ -19761,6 +20134,8 @@ async function applyDelete({io,conversationId,change=null,deletionSource='local'
     pdf_path:ledgerPathForLayer({target,entry,kind:'pdf',moved:nextPaths.pdf}),
     
     
+    // ⚠️ 2026-10-01：Word 那一层以前**整格漏了** —— 文件搬进"已删除"了，账本里那条路径还指着老地方
+    //   （悬空指针）。它现在跟另外四层走同一处判据。
     word_path:ledgerPathForLayer({target,entry,kind:'word',moved:nextPaths.word}),
     attachment_state:state,
     deleted_from_classification:previousClassification,
@@ -19778,6 +20153,9 @@ async function applyDelete({io,conversationId,change=null,deletionSource='local'
   
   
   
+  // 旧货架也得收掉（冻结基线 02 §2：「其余三层 + 该对话附件关系视图一起进回收站」）。
+  //   真文件已经从货架里搬进"已删除"那一格（上面那个实体循环），所以正常情况下这里只剩我们生成的
+  //   清单/命令/名字牌 = 可以连目录一起收；**里面只要还有她没剪走的真文件就一个都不动**，并如实报。
   const shelf_cleanup=await reapEmptyShelfDirectory({io,directory:pathFromIndex(entry,'attachments')});
   const deleted=await loadDeleted(io);
   deleted.deleted[uid]=buildDeletedLedgerEntry({uid,entry,deletedAt,source:deletionSource,reason:deletionReason,previousClassification,oldPaths,bodyPreserved:Boolean(next.raw_path||next.json_path||next.markdown_path)});
@@ -19787,6 +20165,7 @@ async function applyDelete({io,conversationId,change=null,deletionSource='local'
 async function restoreDeleted({io,conversationId,now=()=>new Date().toISOString()}){
   const index=await loadIndex(io); const {uid,entry}=resolveIndexedConversation(index,conversationId);
   
+  // 同上：恢复对话要带回附件关系，不能因为条目上没有 summary 就整段跳过
   const registryValue=await readJsonOptional(io,ATTACHMENT_REGISTRY_PATH);
   const attachmentRegistry=registryValue?normalizeAttachmentRegistry(registryValue):null;
   const deleted=await loadDeleted(io); const prior=entry.deleted_from_classification||deleted.deleted?.[uid]?.previous_classification||deleted.deleted?.[entry.conversation_id]?.previous_classification||{kind:'未归类',name:'',source:'none'};
@@ -19794,9 +20173,13 @@ async function restoreDeleted({io,conversationId,now=()=>new Date().toISOString(
   
 
 
+  /* ⚠️ 2026-10-01（她定的"双路并进"）：恢复只要**原始**在就够 —— 原始永远是主角。
+     `restore_requires_remote`（一条都拿不回来）。JSON 在不在只是"顺带能不能把那层也带回来"。 */
   if(!rawPath||!await exists(io,rawPath)){
     
     
+    // ⚠️ 2026-10-01（三件套）：原来是「本地已删除的主要表示不足，恢复需要从远端重新获取当前 Conversation」——
+    //   两句行话，她看完不知道该干什么。现在说清"要联网重取一次"。
     const error=new Error('这一条本地什么都不剩了，恢复得回网页上重新取一次');
     error.code='restore_requires_remote';
     error.conversation_uid=uid; error.conversation_id=entry.conversation_id;
@@ -19806,6 +20189,10 @@ async function restoreDeleted({io,conversationId,now=()=>new Date().toISOString(
   
   
   
+  // 恢复 = **把四层文件搬回分类目录 + 更新账本 + 恢复附件关系**。
+  // 刻意**不重新渲染/校验对话内容**：2.9.85 写的 01_JSON 不是 3.0 的"标准对话"格式，
+  // 按格式校验会把整个老库挡在门外（真机 2026-09-13：282 个只回来了 2 个，其余全报
+  // "Standard Conversation invalid"）。格式再老也是用户的东西，搬回家不需要先审格式。
   const target=conversationAssetPathsForEntry({title:entry.title,conversation_id:entry.storage_id||entry.conversation_id,classification:prior,indexed:entry});
   const moved=[]; const missingKinds=[]; const toRemove=[];
   const present={raw:false,json:false,markdown:false,pdf:false};
@@ -19815,28 +20202,43 @@ async function restoreDeleted({io,conversationId,now=()=>new Date().toISOString(
   
   
   
+  // ⚠️ 2026-09-19 修审计 F13（P1）：**先复制 + 核对全部目标 → 再提交账本 → 最后才清旧文件**。
+  //   以前是"复制一层就立刻删那一层的旧文件"，而账本要到下面 `saveIndex` 才写：
+  //   中途任何一步失败（审计样本是在第二层写盘处注入失败）→ **旧文件已经删了、账本还指着旧路径**
+  //   → 悬空指针：她再点一次恢复都不知道该从哪接着来。
+  //   现在这一趟只做"复制 + 回读核对"，把要删的旧文件**先记下来**（`toRemove`），
+  //   等账本落盘成功之后才真正删（跟"搬归档进门""换主轴"同一条规矩）。
   for(const kind of ['raw','json','markdown','pdf','word']){
     const from=pathFromIndex(entry,kind); const to=target[kind];
     
     
     
+    // ⚠️ 2026-10-01：**没有落点的层不算"少"** —— 她没开那一层时 `target` 里是 null，
+    //   以前那种写法会把这层也塞进 missingKinds，于是她每次恢复都看到一句
+    //   "少了 word 这一层"（她根本没开过它）—— 那正是"没有"和"失败"混着报的噪音。
     if(!to) continue;
     if(!from) { missingKinds.push(kind); continue; }
     if(from===to){ present[kind]=true; moved.push({kind,path:to,unchanged:true}); continue; }
     if(!await exists(io,from)){ missingKinds.push(kind); continue; }
-    await copyVerified(io,from,to);      
-    toRemove.push(from);                 
+    await copyVerified(io,from,to);      // 读 → 写 → 回读校验
+    toRemove.push(from);                 // 先记着，**账本落盘之后**才删
     present[kind]=true;
     moved.push({kind,path:to});
   }
   
   
   
+  // ⚠️ 账本绝不许写"盘上不存在的路径"（2026-09-18 审计：`missingKinds` 以前算了却没人用，
+  //   于是恢复一条少了 PDF/Markdown 的对话之后，账本指着不存在的文件，而界面说"恢复成功"）。
+  //   现在：没带回来的层 → 路径写 null（= 没有就是没有），并把"少了哪几层"如实交出去。
   const next={...entry,classification:prior,local_state:'active',
     raw_path:present.raw?target.raw:null,
     
     
     
+    // ⚠️ 2026-10-01（四层同级）：**她关着的那一层不该被这一步抹成 null** ——
+    //   那一层这一趟根本没动过（没有落点、文件也没进过回收站），账本里原来那条路径照旧。
+    //   开着但没带回来的层仍然是"没有就是没有"（`ledgerPathForLayer` 给 null，`missing_kinds` 如实报）。
     json_path:ledgerPathForLayer({target,entry,kind:'json',moved:present.json?target.json:null}),
     markdown_path:ledgerPathForLayer({target,entry,kind:'markdown',moved:present.markdown?target.markdown:null}),
     pdf_path:ledgerPathForLayer({target,entry,kind:'pdf',moved:present.pdf?target.pdf:null}),
@@ -19857,10 +20259,14 @@ async function restoreDeleted({io,conversationId,now=()=>new Date().toISOString(
   }
   index.conversations[uid]=next; await saveIndex(io,index,now); delete deleted.deleted[uid]; delete deleted.deleted[entry.conversation_id]; await saveDeleted(io,deleted,now);
   
+  // **账本已经指着新位置了，现在才清旧位置的文件**（F13：这一步不许提到账本落盘之前）。
   if(toRemove.length) await removeBestEffort(io,toRemove);
   
   
   
+  // 恢复之后**货架要摆回来**（冻结基线 02 §5：恢复带回四层 + 关系；货架是关系的表示，不能只剩关系没有货架）。
+  //   以前这里只搬四层 + 复活关系，货架一直空着 —— 她恢复一条对话会看到"只有清单没有名字牌"。
+  //   铺不出来**不许拖垮恢复**（正文已经回来了），但要如实报出来。
   let shelf=null; let shelfError=null;
   if(attachmentRegistry){
     try{
@@ -19878,12 +20284,12 @@ function resolveFolderRoot(kind, fieldName) {
   error.code = 'folder_kind_unknown';
   throw error;
 }
-/* [REV-2026-10-08] 「空文件夹 = auto：在其它所有层（含附件层）建同名文件夹」（用户 2026-10-08 锁定）。
-   ⚠️ 原来这里**硬要求** `io.rootHandle`（浏览器目录句柄），于是"空夹补镜像"在 Node / 无句柄的 io 上
-      一步都走不了（本地收尾测试也就没法验）。现在改成两态：
-        · 有 `io.rootHandle`（真插件）→ 走原来的目录句柄（`getDirectoryHandleAt`）；
-        · 只有 `io.ensureDir`（Node 临时库 / 收敛测试）→ 走 `ensureDir` 建目录。
-      两条路都**只建空目录**，不碰任何文件。 */
+// [REV-2026-10-08] 「空文件夹 = auto：在其它所有层（含附件层）建同名文件夹」（用户 2026-10-08 锁定）。
+//   ⚠️ 原来这里**硬要求** `io.rootHandle`（浏览器目录句柄），于是"空夹补镜像"在 Node / 无句柄的 io 上
+//      一步都走不了（本地收尾测试也就没法验）。现在改成两态：
+//        · 有 `io.rootHandle`（真插件）→ 走原来的目录句柄（`getDirectoryHandleAt`）；
+//        · 只有 `io.ensureDir`（Node 临时库 / 收敛测试）→ 走 `ensureDir` 建目录。
+//      两条路都**只建空目录**，不碰任何文件。
 async function createFolderMirror({io,folder,createIn}){
   const root=resolveFolderRoot(createIn,'create_in');
   const path=`${root}/${normalizeFolder(folder)}`;
@@ -19957,28 +20363,28 @@ module.exports={ DELETED_PATH,loadIndex,saveIndex,loadDeleted,saveDeleted,buildD
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// conversation-content-scan.js — 「这几条对话的正文，你在文件管理器里改过没有」（2026-09-19）
+//
+// 为什么要它（GPT 独立复核 2026-09-19 指出，我复核确认 —— 审计 F23 的验收里本来就写着"**人工内容**"）：
+//   3.0.105 的日常检查覆盖了"对话位置 / 附件本体 / 目录变化"，**唯独"人工正文改动"没进去**：
+//   她把某条 Markdown 打开、末尾加一句保存 → 日常检查报 `变化 0 / content_scan: ran` ——
+//   机制在跑，但这一类改动**不归那条扫描器管**（正文改动只有"保存/提取那条链"才会去看）。
+//   ⚠️ 这不算彻底没做（保存/提取时会认出来，F10 那条已修），但**产品承诺比能力宽**：
+//     以后不许写"已自动检查所有本地修改"，除非把这一块补上 —— 这一版就是补它。
+//
+// 做法（**便宜的那条路优先**，绝不能把"打开面板"拖慢 —— 那是 3.0.90/3.0.91 的血债）：
+//   ① 每条对话先**看记录**：账本里存着上次保存时两份表示（JSON/Markdown）的**大小 + 时间戳**
+//      （`local_surface_metadata`，保存那条链写的）→ 拿 `stat` 比一下就知道"她动过没有"（两次 stat，不读内容）；
+//   ② **对得上** → 这条**没动过**（一个字节都不读）；
+//   ③ **对不上**（或压根没有记录）→ 才走那条现成的人工编辑检查（`inspectLocalEditsForRead`，
+//      它自己会 diff Markdown/JSON 与基线）→ 把"改了/没改/有冲突/核不动"如实分开报；
+//   ④ **有上限**（默认 60 条）：到上限就停下并如实说"这次只看了 N 条、还剩 M 条"——
+//      **不许**让一次打开面板变成"读几百条正文"（她要的是打开秒开）。
+//
+// ⚠️ 三条口径：
+//   · 它**只读**，一个字都不写库（改不改正文是"保存/提取"那条链的事）；
+//   · "没有记录" ≠ "没改过" —— 分别报（`unchecked_no_baseline`），不许当"没问题"；
+//   · 核不动（读失败/有冲突）也单独报原因。
 
 const DEFAULT_MAX_CONVERSATIONS = 60;
 
@@ -19986,14 +20392,14 @@ function statNumber(stat, key) {
   const value = Number(stat?.[key] ?? stat?.[key === 'last_modified' ? 'lastModified' : key]);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
-
-
-
-
-
-
-
-
+// 账本里那份"上次保存时的样子"跟盘上现在一样吗？→ 'same' | 'changed' | 'unknown'
+/* ⚠️ 2026-10-01（她定的"备用电源"那条，这一处是"没有对象"的那一半）：
+   她的规矩是「**你要改，前提是你能读它**」—— 所以她**只留原始**（JSON/Markdown 都关着）时，
+   "你改过正文吗"这件事**根本没有对象**（原始她看不懂、不会去动它）。
+   以前这里要求**两份都在**才算得出来（`if (!stored?.json || !stored?.markdown) return 'unknown'`），
+   于是那一整块**静默不检查**（她看到的是"没什么可说的"，而真相是"这一块我根本没看"）。
+   现在改成：**有哪几份就比哪几份**（她开着 Markdown 就比 Markdown）；
+   **一份都没有** → 如实回 `no-layer`（"没有可核对的那一层"），跟"没记录过基线"分开说。 */
 function comparableKinds(stored = null, now = null) {
   const kinds = [];
   for (const kind of ['json', 'markdown']) {
@@ -20003,19 +20409,19 @@ function comparableKinds(stored = null, now = null) {
 }
 function surfaceMetadataVerdict(stored = null, now = null) {
   const here = now || {};
-  
+  // 「两边都有这一份」才比得上（**键在就算有**：值是 null = 那一份不见了，照样要参与判断）
   const kinds = ['json', 'markdown'].filter((kind) => stored?.[kind] && Object.prototype.hasOwnProperty.call(here, kind));
   if (!kinds.length) return 'unknown';
   const sameOne = (a, b) => Number(a?.size) === Number(b?.size)
     && statNumber(a, 'last_modified') != null && statNumber(b, 'last_modified') != null
     && statNumber(a, 'last_modified') === statNumber(b, 'last_modified');
-  
+  // ⚠️ `here[kind]` 是 null（有路径却读不到 = 那一份不见了）→ **不算没改**（删/挪文件也是本地改动）
   return kinds.every((kind) => Boolean(here[kind]) && sameOne(stored[kind], here[kind])) ? 'same' : 'changed';
 }
 
-
-
-
+// 盘上现在**真有哪几份**（她开着的那几层才算数）。
+//   ⚠️ 她**有路径却读不到** → 那一条记成 `null`（"这一份不见了"），不许当成"没有这一层"；
+//      两个路径都没有（她只留原始）→ 返回 null = 这一条没有可核对的那一层。
 async function captureStats(io, entry) {
   if (typeof io?.stat !== 'function') return null;
   const paths = {
@@ -20033,10 +20439,10 @@ async function captureStats(io, entry) {
   return Object.keys(out).length ? out : null;
 }
 
-
-
-
-
+/**
+ * @returns {Promise<{checked:number, changed:Array, unchanged:number, unchecked_no_baseline:number, unchecked_limit:number, conflicts:Array, unreadable:Array, remaining:number}>}
+ *  —— 数目如实报，**永不抛**
+ */
 async function scanConversationBodyChanges({
   io = null,
   index = null,
@@ -20054,21 +20460,21 @@ async function scanConversationBodyChanges({
     if (result.checked >= maxConversations) { result.unchecked_limit += 1; continue; }
     position += 1;
     try {
-      
+      // ① 有记录先按记录比（两次 stat，不读内容）
       const stats = await captureStats(io, entry);
       const verdict = surfaceMetadataVerdict(entry.local_surface_metadata || null, stats);
       if (verdict === 'same') { result.unchanged += 1; result.checked += 1; continue; }
-      
-
-
-
+      /* ⚠️ 2026-10-01：「**没有可核对的那一层**」跟「还没记过基线」是两件事，分开报。
+         她只留原始（JSON/Markdown 都关着）时，"你改过正文吗"根本没有对象 ——
+         那时**不许沉默，也不许当成"没改过"**，更不许去走那条深层检查然后报"读不出来"（那是委屈她）。
+         ⚠️ 判据看的是**账本里有没有那两个路径**（"她留没留那一层"是她的事），不是 stat 的结果。 */
       const keepsComparableLayer = Boolean(entry.json_path || entry.paths?.json || entry.markdown_path || entry.paths?.markdown);
       if (!keepsComparableLayer) { result.unchecked_no_layer += 1; result.checked += 1; continue; }
       if (verdict === 'unknown' && !entry.content_state_path) {
-        
+        // 连"上次保存时的样子"都没有 → **不许当"没改过"**（那是"没核过"）
         result.unchecked_no_baseline += 1; result.checked += 1; continue;
       }
-      
+      // ③ 真去看一眼（走现成那条人工编辑检查 —— 只读、不写库）
       const { inspectLocalEditsForRead } = require('../content/content-state');
       await onProgress({ phase: 'body-scan', position, total: Math.min(rows.length, maxConversations), title: entry.title || uid, conversation_uid: uid });
       const inspected = await inspectLocalEditsForRead({ io, indexed: entry, now });
@@ -20085,7 +20491,7 @@ async function scanConversationBodyChanges({
   return result;
 }
 
-
+// 那一句话（面板/任务日志都念它）—— **把"没有记录"和"核不动"分开说**，不许含糊成"都在掌控中"
 function bodyScanLine(scan) {
   if (!scan) return '';
   const changed = Number(scan.changed?.length || 0);
@@ -20099,7 +20505,7 @@ function bodyScanLine(scan) {
   if (conflicts) parts.push(`${conflicts} 条有人工内容冲突需要你决定`);
   if (unreadable) parts.push(`${unreadable} 条核不动（原因在下面）`);
   if (noBaseline) parts.push(`${noBaseline} 条没有"上次保存时的样子"可比（**不是"没改过"，是这次没核**）`);
-  
+  // 「没有可核对的那一层」＝ 你把 JSON/Markdown 关了 → 根本没对象可核（**如实说，不许沉默**）
   if (noLayer) parts.push(`${noLayer} 条没有可核对的那一层（你把 JSON 和 Markdown 都关了，插件不替你核这一块）`);
   if (capped) parts.push(`这次只看了 ${Number(scan.checked || 0)} 条，还剩 ${capped} 条没看（下次接着看）`);
   if (!parts.length) return `正文检查：看了 ${Number(scan.checked || 0)} 条，没有发现被你改过的正文。`;
@@ -20260,6 +20666,8 @@ const MAJOR_KINDS = ['raw', 'json', 'markdown', 'attachments'];
 
 
 
+/* ⚠️ 2026-09-30（她定的 §V5）：层目录名是**她排出来的**（号 = 位置），所以不许写死。
+   认"这条路径在哪一层"也一律走它（只看名字那半截：01_JSON 与 03_JSON 都认成 JSON）。 */
 const layerNumbering = require('../library/layer-numbering');
 const ROOT_BY_KIND = { raw: '00_原始', json: '01_JSON', markdown: '02_Markdown', attachments: '04_附件' };
 const LEGACY_KIND_BY_ROOT = new Map(Object.entries(ROOT_BY_KIND).map(([kind,root])=>[String(root).toLowerCase(),kind]));
@@ -20269,6 +20677,14 @@ function layerKindFromDirectory(value){
   return layerNumbering.layerFromDirectory(raw)?.layer || LEGACY_KIND_BY_ROOT.get(raw.toLowerCase()) || '';
 }
 function rootForKind(kind) { return layerNumbering.currentDirs()[kind] || ROOT_BY_KIND[kind] || ''; }
+// ── 「这一格目录是哪一层」的**唯一合同**（2026-09-19 修审计 F14）────────────────────────
+// 缺陷现场（P08 / P09）：发现器输出的是**目录名**（`present_in: '02_Markdown'`），
+//   而执行器只认 `'markdown'` 这个词 —— `String(createIn).toLowerCase()==='markdown'` 对
+//   `'02_markdown'` 不成立 → **落到 else 那一支（JSON）**：
+//   她点"补上 Markdown 那一格"，实际建出来的是 JSON 目录；点"删掉空的 Markdown 目录"，
+//   实际删的是 JSON 目录。执行器有"目录必须为空"这条保护，所以那次没删掉她的东西，但**做的事是错的**。
+// 现在：**一个词表** —— 内部一律用 kind（`'json'` / `'markdown'`），写盘时才换成目录名；
+//   换个来源（老库里的 `01_JSON` 写法、界面传来的大写）也认，**认不出来就报错，绝不默认成 JSON**。
 function folderKindOf(value) {
   const raw = String(value || '').trim();
   if (!raw) return '';
@@ -20290,6 +20706,10 @@ const EXT_BY_KIND = { raw: '.raw.json', json: '.json', markdown: '.md', pdf:'.pd
 
 
 
+// 「归档 / 已删除」= **门**（`11_归档` / `12_已删除`），门内套四层（2026-09-18 按她的口径改：
+//   "既然已经归档了，就不希望在自己的分类里看到它，应该按 GPT 那样子走"）。
+//   审计必须照样认出"门里的层" —— 否则归档/已删除的对话会被当成"文件不见了"，整批被误判。
+//   用法：**判"这是哪一层"时先把门剥掉**；真正读文件仍然用原路径。
 const GATE_ROOTS = ['11_归档', '12_已删除'];
 /* ⚠️ 2026-10-07 E 批：两个容器都要当“结构前缀”剥掉（对称）。 */
 const STRUCTURAL_PREFIX_ROOTS = [...GATE_ROOTS, '10_自命名', '10_项目'];
@@ -20338,6 +20758,14 @@ async function exists(io, path) { if (!path) return false; if (typeof io.exists 
 
 
 
+// Markdown 里的对话身份（**认不出 ≠ 被删**，见下面那条 ⚠️）。
+//   ① 老形状：front matter 里的 `conversation_id: xxx`（历史上只有 `includeMachineMarkers:true` 才写，
+//      而生成端**写死了 false** → 库里生成的 Markdown 从来没有这一行）。
+//   ② 新形状（2026-09-19，修 F01）：顶部一行 HTML 注释 —— **渲染出来看不见、不挡阅读**：
+//      `<!-- ai-chat-flow:conversation id="conv_x" platform="chatgpt" -->`
+//   为什么两边都要认：老库里已经有几百个文件是 ① 的形状，新生成的走 ②。
+// ⚠️ 它们**只回答"这条文件自报是谁"**；调用方不许把"这里没写"当成"这条对话被删了"
+//   （审计 F01 的根因就是那条推理：改个名 → 旧路径没了 + 新路径认不出 → 判成整条对话被删）。
 function parseMarkdownConversationId(text) {
   const head = String(text || '').slice(0, 65536);
   const frontMatter = head.match(/^conversation_id:\s*["']?([^"'\n\r]+)["']?\s*$/m)?.[1]?.trim();
@@ -20374,6 +20802,7 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
         const expected = pathFromIndex(entry, kind);
         if (!expected) continue;
         
+        // 附件层标记两代名字都要认：当前 `00 附件清单.json`、老库 `00_附件索引.json`
         const scanPath = kind === 'attachments'
           ? [`${normalizePath(expected)}/00 附件清单.json`, `${normalizePath(expected)}/00_附件索引.json`]
           : [normalizePath(expected)];
@@ -20393,14 +20822,22 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
   
   
   
+  // 原始层的文件名两代不一样，必须都认：
+  //   3.0   →  <名字>.raw.json
+  //   2.9.85 →  <名字>.json      （真机账本原始记录：00_原始/未归类/实验流水线验收__52fb13.json）
+  // 只认 .raw.json 的后果（真机事故 2026-09-12）：老库每个对话的原始层候选都是空 →
+  // 判成 missing → 与其它表示一起构成"一致删除"向量 → **整个对话被当成删掉、自动搬进回收站**。
   const majorFiles = paths.map(normalizePath).filter((path) => (
     (() => {
       
       
+      // 判"这是哪一层"时要**先把门剥掉**（`11_归档/00_原始/…` 也是原始层）——
+      //   否则归档/已删除的对话一个都进不了扫描集合，会被整批判成"文件不见了"（2026-09-18）。
       const bare = withoutGate(path);
       
       const hereLayer=layerKindFromDirectory(bare.split('/').filter(Boolean)[0]||'');
       const here = hereLayer ? {layer:hereLayer} : null;
+      // ⚠️ §V5：认层**只看名字那半截** —— 她改了号（01_JSON → 03_JSON）也照样认得出
       if (!here) return false;
       if (here.layer === 'raw' || here.layer === 'json') return bare.endsWith('.json');
       if (here.layer === 'markdown') return bare.endsWith('.md');
@@ -20417,10 +20854,16 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
     
     
     
+    // 原始层两种命名都要认（3.0 的 <名字>.raw.json / 2.9.85 的 <名字>.json）。
+    // 这里原来只认 .raw.json，于是老库的原始文件在下面 `if (!kind) continue` 被直接丢掉 →
+    // 原始层判 missing → 整对话被判"删除"（真机事故 2026-09-12 的另一半成因）。
+    // ⚠️ 判"这是哪一层"一律先剥掉门（`11_归档/` / `12_已删除/`）—— 不剥的话门里的对话
+    //   一条都进不了扫描集合，会被整批判成"文件不见了"（2026-09-18）。
     const bare = withoutGate(path);
     
     const layerHereKind=layerKindFromDirectory(bare.split('/').filter(Boolean)[0]||'');
     const layerHere = layerHereKind ? {layer:layerHereKind} : null;
+    // ⚠️ §V5：同上，认层只看名字那半截
     if (layerHere?.layer === 'raw' && bare.endsWith('.json')) kind = 'raw';
     else if (layerHere?.layer === 'json' && bare.endsWith('.json')) kind = 'json';
     else if (layerHere?.layer === 'markdown' && bare.endsWith('.md')) kind = 'markdown';
@@ -20436,6 +20879,8 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
     try {
       
       
+      // Quick Reconcile only opens files whose current path is not already trusted by the index.
+      // Those are precisely the candidates that may represent a move/rename/duplicate/new file.
       const id = await identify(io, path, kind);
       if (!id) throw new Error('缺少 conversation_id');
       if (!observed.has(id)) observed.set(id, emptyObserved());
@@ -20444,6 +20889,11 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
       
       
       
+      // 附件层记的必须是**货架文件夹**：清单文件两代名字都要剥（当前 `00 附件清单.json` / 老库 `00_附件索引.json`）。
+      // ⚠️ 只剥老名字的后果（2026-09-18 审计查出，真库实测 307 条里 302 条中招）：
+      //   货架位置被记成 `…/00 附件清单.json`，跟账本里的文件夹路径一比 → 每条对话都判成"被移动"，
+      //   而移动是**自动执行**的（`autoSettleChangeDecision` 对 move 返回 apply）→ 整库会被搬成
+      //   "一条对话一个文件夹"。quick 模式走上面的 `expectedByPath` 捷径拿的是对的路径，所以测试没拦住。
       const observedPath = kind === 'attachments' ? normalizePath(path).replace(/\/00[_ ]附件(索引|清单)\.json$/, '') : path;
       observed.get(id)[kind].push(observedPath);
     } catch (error) {
@@ -20454,6 +20904,10 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
   
   
   
+  // 兜底（真机事故 2026-09-12）：身份识别只要漏掉**任何一个**表示（老命名、格式差异、读取失败…），
+  // 它就会被判成 missing；而"表示们都消失"会直接构成"整对话删除"向量 → 自动搬进回收站。
+  // 所以加一条硬底线：**账本记的那个位置磁盘上确实有文件，就不许判 missing**。
+  // 这不是掩盖问题，而是把"看不见"和"不存在"分开——看不见不等于没东西。
   if (index?.conversations) {
     const onDisk = new Set(paths.map(normalizePath));
     for (const entry of Object.values(index.conversations)) {
@@ -20461,7 +20915,7 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
       const id = String(entry.conversation_id || entry.source_identity?.native_conversation_id || '');
       if (!id) continue;
       for (const kind of MAJOR_KINDS) {
-        if (kind === 'attachments') continue; 
+        if (kind === 'attachments') continue; // 附件视图是文件夹，另有判定
         const recorded = normalizePath(pathFromIndex(entry, kind));
         if (!recorded || !onDisk.has(recorded)) continue;
         if (!observed.has(id)) observed.set(id, emptyObserved());
@@ -20481,6 +20935,14 @@ async function scanMajorRepresentations(io, { mode='deep', index=null, onProgres
 
 
 
+// 某一层里**认不出身份**的文件（2026-09-19，审计 F01 后半）。
+//   为什么它必须参与"删没删"的判断：她的现场就是——
+//     在文件管理器里**只把 Markdown 改个名** → 账本那个位置没文件了（`from` 不在盘上）
+//     + 新名字那个文件认不出身份（identity 读不出来）→ 旧代码直接判 `missing` → **delete（自动回收）**。
+//   她的话（意思）一直都在：**不能证明删除，就不许自动回收**。所以这里把"同层有认不出的文件"
+//   当成"这可能是改名后的它" → 一律降级成 `uncertain`（**显示给她看，绝不自动动手**）。
+//   ⚠️ 反过来也要守住：真的删干净了（同层没有任何认不出的文件）→ 仍然照旧判 delete
+//     （"她真删了"不许被这条放过，测试 MARKID-006 钉住）。
 function unreadableByKindFrom(unreadable = []) {
   const map = new Map();
   for (const item of unreadable || []) {
@@ -20494,9 +20956,12 @@ function unreadableByKindFrom(unreadable = []) {
 
 
 
+// 这一格目录**现在还在不在盘上**（2026-09-19 修审计 F04）。
+//   判据只用"路径清单"（目录本身也在清单里；有东西在它下面也算它在）——
+//   不需要去猜"这条路径是文件还是目录"，也就不可能把"看得见"当成"没有"。
 function directoryStillThere(dir, pathSet = null) {
   const target = normalizePath(dir);
-  if (!target || !pathSet) return null;                    
+  if (!target || !pathSet) return null;                    // 查不了 → null（**不是**"不在"）
   const prefix = `${target}/`;
   for (const path of pathSet) {
     const candidate = normalizePath(path);
@@ -20504,25 +20969,27 @@ function directoryStillThere(dir, pathSet = null) {
   }
   return false;
 }
-/* [REV-2026-10-08] 「定位不确定」的 **auto 记账**形状（用户 2026-10-08 锁定：这一格**不进待处理**）。
-   `automatic:true` + `auto_settle:'ledger-only'` = 只记一笔账，**盘上文件一个字不动**。 */
+// [REV-2026-10-08] 「定位不确定」的 **auto 记账**形状（用户 2026-10-08 锁定：这一格**不进待处理**）。
+//   `automatic:true` + `auto_settle:'ledger-only'` = 只记一笔账，**盘上文件一个字不动**。
 function ledgerUncertain({ kind = '', from = '', candidates = [], reason = '' } = {}) {
   return { kind, type:'uncertain', from, to:null, candidates, reason, automatic:true, auto_settle:'ledger-only' };
 }
 async function representationChange(io, kind, previous, candidates, unreadablePaths, unreadableOfKind = [], pathSet = null) {
   const from = normalizePath(previous);
   const list = [...new Set((candidates || []).map(normalizePath).filter(Boolean))].sort();
-  /* [REV-2026-10-08] 用户 2026-10-08 锁定：「**待处理只允许 3 种出现**」，而 `uncertain`
-     （定位不确定）**不存在** —— 「没项目 → 去自命名；没分类 → 直接进「未归类」」，
-     永远有落点。所以这里**不再产生待处理**，改成 **auto 记账**：
-     盘上事实原样不动（`auto_settle:'ledger-only'`），只把"这一处查不出唯一答案"记一笔账。 */
+  // [REV-2026-10-08] 用户 2026-10-08 锁定：「**待处理只允许 3 种出现**」，而 `uncertain`
+  //   （定位不确定）**不存在** —— 「没项目 → 去自命名；没分类 → 直接进「未归类」」，永远有落点。
+  //   所以这里**不再产生待处理**，改成 **auto 记账**：盘上事实原样不动（`auto_settle:'ledger-only'`）。
   const ledger = (reason) => ledgerUncertain({ kind, from, candidates:list, reason });
   if (from && unreadablePaths.has(from)) return ledger('上次位置仍有文件，但当前无法读取身份（自动记账：不动盘上文件；下次检查仍按事实重算）');
   if (list.length > 1) {
     const candidatesList = [...new Set([from, ...list].filter(Boolean))];
-    /* ⚠️ 2026-10-06：取回区是**目录**，不能拿目录去 io.read 比内容。
-       每个取回区里那条对话只对应一份清单（`00 附件清单.json` / `00_附件索引.json`），
-       所以"两份取回区内容是否相同"= "两份清单是否逐字节相同"。 */
+    /* ⚠️ 2026-10-06：多副本先比**内容**。附件取回区搬家时旧目录没被收掉，会出现
+       "同一 conversation_id 两份"，而旧的那份和新的内容一模一样。
+       以前一律报 uncertain 弹卡，就变成"点了整理、也说执行了、卡却一直在"。
+       注意：取回区是**目录**，不能拿目录去 io.read 比内容 —— 每个取回区里那条对话
+       只对应一份清单（`00 附件清单.json` / `00_附件索引.json`），
+       所以"两份取回区内容是否相同" = "两份清单是否逐字节相同"。 */
     /* ⚠️ 2026-10-07（用户定规）：**可再生成的不参与比较**。
        清单（`00 附件清单.json`）里记的是**它自己所在的位置**，
        所以两份取回区的清单**天生不同** —— 拿它比“内容是否相同”永远失败，
@@ -20567,6 +21034,10 @@ async function representationChange(io, kind, previous, candidates, unreadablePa
     
     
     
+    // ⚠️ 附件货架那一格（2026-09-19 修审计 F04）：**目录还在**就不许当成"她删了货架"。
+    //   取货命令按设计会清掉清单/名字牌；她也可能只是把真文件取走了还没剪文件夹。
+    //   以前这两种都被判成 `attachments-detached` → 自动回收关系（理由写着 `shelf-folder-deleted`）——
+    //   她明明只是取了个货，附件绑定却没了。现在：**目录还在 → 不自动动手，如实列出来让她看一眼**。
     if (kind === 'attachments') {
       const stillThere = directoryStillThere(from, pathSet);
       if (stillThere === true) {
@@ -20577,6 +21048,7 @@ async function representationChange(io, kind, previous, candidates, unreadablePa
       }
     }
     
+    // 账本那个位置空了，但这一层里还有**认不出身份**的文件 → 可能是改名后的它 → 不许判删除
     if ((unreadableOfKind || []).length) {
       return ledger(`资料库记录那个位置已经没有文件了，但这一层里有 ${unreadableOfKind.length} 个文件认不出身份（可能是你改名后的它）—— 不能证明是删除，自动记账，不动盘上文件`);
     }
@@ -20597,6 +21069,10 @@ async function representationChange(io, kind, previous, candidates, unreadablePa
 
 
 
+// ── 「她把这个文件拖进/拖出"门"了没有」（2026-09-19 修审计 F18，P1）────────────────────
+// 门 = `11_归档` / `12_已删除`（状态，不是分类）。她在文件管理器里把四层拖进归档门，
+//   以前被判成**普通移动**、目标算出来还是原来的分类 → 插件**悄悄把她的文件搬回来**，
+//   状态还是 active（审计 P18）。门的变化必须单独认出来，交给生命周期那套处理器。
 function gateOf(path) {
   const first = normalizePath(path).split('/').filter(Boolean)[0] || '';
   return GATE_ROOTS.includes(first) ? first : '';
@@ -20611,20 +21087,30 @@ const GATE_ACTIONS = { '11_归档': { enter: 'gate-archive', leave: 'gate-unarch
 
 
 
+// 「门的变化」只看**内容层**（原始 / JSON / Markdown）——**货架（04_附件）不参与**。
+//   ⚠️⚠️ 2026-09-19（**GPT 独立复核复现出来的真缺陷，我复核确认**）：
+//     他在文件管理器里把 `00_原始`/`01_JSON`/`02_Markdown` 三层拖进 `11_归档`、**货架没跟着拖**（非常现实的操作），
+//     而我第一版把货架那一条也一起拿来判"方向一致" → 货架那层的门没变（`''`）→ 判成"说不清" → **掉回普通移动** →
+//     自动处理又把 raw 搬回当前区（她表达的是"我要归档"，插件理解成"你挪错地方了"）。
+//     可这套代码自己早就有条规矩（冻结基线《00_附件删除与关系语义》§二、F04 那条注释）：
+//     **附件视图不参与"整条对话"的向量**。这里也一样 —— 货架拖没拖，不该影响"她是不是归档了这条对话"。
+//   剩下的情况才真的含糊：**内容层之间**方向不一致（只拖了 JSON、没拖 raw/markdown）→ 交给她看（uncertain），
+//   绝不许当成"普通移动"再给她搬回去。
 function gateChangeOf(reps = []) {
   const content = (reps || []).filter((rep) => rep && rep.kind && rep.kind !== 'attachments' && String(rep.from || '').length);
   if (!content.length) return null;
-  if (content.some((rep) => rep.type === 'missing')) return null;      
+  if (content.some((rep) => rep.type === 'missing')) return null;      // 有层不见了 → 那是"删除/缺失"，另判
   const fromGates = new Set(content.map((rep) => gateOf(rep.from)));
   const toGates = new Set(content.map((rep) => gateOf(rep.to || (rep.candidates || [])[0] || rep.from)));
-  if (fromGates.size !== 1) return null;                              
+  if (fromGates.size !== 1) return null;                              // 连"原来在不在门里"都不一致 → 交给别的判据
   const fromGate = [...fromGates][0];
   
+  // 内容层之间**目标门不一致**（只拖了一半）→ **含糊**：交给她看，绝不自动动手（更不许搬回去）
   if (toGates.size !== 1) return { ambiguous: true, from_gate: fromGate, to_gates: [...toGates], rep_count: content.length };
   const toGate = [...toGates][0];
-  if (fromGate === toGate) return null;                            
-  const enter = GATE_ACTIONS[toGate]?.enter || null;               
-  const leave = fromGate ? (GATE_ACTIONS[fromGate]?.leave || null) : null;   
+  if (fromGate === toGate) return null;                            // 门没变
+  const enter = GATE_ACTIONS[toGate]?.enter || null;               // 进了门
+  const leave = fromGate ? (GATE_ACTIONS[fromGate]?.leave || null) : null;   // 出了门
   const type = enter || leave;
   if (!type) return null;
   return { type, from_gate: fromGate, to_gate: toGate, rep_count: content.length };
@@ -20637,11 +21123,8 @@ async function classifyMajorChange(entry, observed, unreadablePaths, unreadableB
   }
   if (reps.some((r) => ['duplicate','uncertain'].includes(r.type))) {
     /* ⚠️ 2026-10-06：多副本先看**内容是否一致**，一致就不用问人。
-       附件取回区搬家时旧目录没被收掉，会出现"同一 conversation_id 两份"，
-       而旧的那份和新的内容其实一模一样。以前一律报 uncertain 弹卡，
-       就变成"点了整理、也说执行了、卡却一直在"。判定在 representationChange 里
-       按内容哈希做出（auto_converge）：
-         · 副本内容**全都一致** → 自动归并，并把多余目录交给调用方收掉，不弹卡
+       判定在 representationChange 里按内容哈希做出（auto_converge）：
+         · 副本内容**全都一致** → 自动归并，多余目录交给调用方收掉，不弹卡
          · 只要有一份内容不同 → 仍 uncertain，交给人决定 */
     const converged = [];
     const stillUncertain = [];
@@ -20658,13 +21141,14 @@ async function classifyMajorChange(entry, observed, unreadablePaths, unreadableB
         auto_converge:converged,
       };
     }
-    /* [REV-2026-10-08] 用户 2026-10-08 锁定：`uncertain` **不进待处理**（"没项目→自命名、没分类→未归类"，
-       永远有落点）→ 这里只**自动记账**：盘上文件一个字不动（`auto_settle:'ledger-only'`）。 */
+    // [REV-2026-10-08] 用户 2026-10-08 锁定：`uncertain` **不进待处理** → 只**自动记账**，盘上文件不动。
     return { ...ledgerUncertain({ reason:stillUncertain.map((r)=>`${r.kind}: ${r.reason || r.type}`).join('；'), candidates:stillUncertain.flatMap((r)=>r.candidates||[]) }), representations:reps };
   }
 
   
   
+  // A leaf rename is presentation metadata, not a placement vector. Keep it visible
+  // so the index can accept the user's local filename without inventing a conflict.
   const renames = reps.filter((r) => r.type === 'renamed');
   const effective = reps.filter((r) => !['none','renamed'].includes(r.type));
   if (!effective.length) {
@@ -20672,6 +21156,7 @@ async function classifyMajorChange(entry, observed, unreadablePaths, unreadableB
     return null;
   }
   if (effective.every((r) => r.type === 'added')) {
+    // [REV-2026-10-08] 用户 2026-10-08 锁定：`repair`（"账本与盘上不符"）**自动按盘上事实修 + 记账**，不进待处理。
     return { type:'repair', automatic:true, auto_settle:'apply', reason:'索引原先缺少路径，本地现在出现了表示（自动按盘上事实修 + 记账）', representations:reps, renames };
   }
   if (effective.some((r) => r.type === 'added')) {
@@ -20682,10 +21167,14 @@ async function classifyMajorChange(entry, observed, unreadablePaths, unreadableB
   
   
   
+  // ⚠️ 门的进/出**优先于普通移动**（2026-09-19 修审计 F18）：
+  //   拖进 `11_归档` / `12_已删除`（或拖出来）是**状态变化**，不是换分类。
+  //   不先认出来的话，下面的向量逻辑会算出一个"普通移动"（目标还是原来的分类），
+  //   自动处理就把文件从门里搬回来 —— 她明明归档了，插件却当没发生（审计 P18 的现场）。
   const gateChange = gateChangeOf(reps);
   if (gateChange?.ambiguous) {
     
-    /* [REV-2026-10-08] 同上：**不进待处理**，只记账、不动盘上文件。 */
+    // 内容层之间方向不一致（只拖了一半进/出门）→ **不进待处理**，只自动记账、一个字都不动
     return {
       type: 'uncertain',
       automatic: true,
@@ -20721,6 +21210,12 @@ async function classifyMajorChange(entry, observed, unreadablePaths, unreadableB
   
   
   
+  // ⚠️ **附件视图（04_附件/<对话>/）不参与"整条对话"的向量**（2026-09-18 审计修的一条"会删错东西"的缺陷）：
+  //   冻结基线《00_附件删除与关系语义》§二：「附件**不在表现对象里** —— 删对话视图里的附件不会触发"删对话"」；
+  //   她 2026-09-17 裁定一：「货架文件夹**整个不见了**（她删的）→ **不补**，并且清掉这条对话的附件引用关系」。
+  //   修之前的行为：货架文件夹一没，四层都没动 → 唯一向量 = missing → 判 delete → **整条对话自动进回收站**。
+  //   也就是"她按自己的规矩做事，反而把对话删掉了"。现在：附件层单独报一件事（attachments-detached），
+  //   绝不参与 delete / move 的判定；而且它的候选目录仍然留在 `representations` 里（移动时照样带着货架走）。
   const vectorReps = effective.filter((r) => r.kind !== 'attachments');
   if (!vectorReps.length) {
     const shelfGone = effective.some((r) => r.kind === 'attachments' && r.type === 'missing');
@@ -20758,6 +21253,13 @@ async function classifyMajorChange(entry, observed, unreadablePaths, unreadableB
 
 
 
+// 附件那几层的根目录：**认当前那个**（由层编号算出来），外加老库那个旧名字。
+// ⚠️ 2026-09-28 附件收尾：这里以前在**两处**各写了一遍字面量 `'附件/'`，而那是**更早一代**的目录名 ——
+//   当前规范是 `04_附件`（层编号算的；她把四层全开时是 `05_附件`，所以连 `04_附件` 都不许写死）。
+//   后果是**探针复现过的误判**：候选集永远为空 → 每一件"其实好好躺在盘上"的附件都被算成
+//   `attachment-local-delete`（`fileSet.has(expected)` 恒 false、候选也找不到），
+//   还会带出 `collection_change:'delete'` —— 而那一条**在自动收敛清单里，会被真的执行**。
+//   根目录只许在这两处函数里算一次，别处一律引它们。
 function attachmentRoots() {
   return [...new Set([rootForKind('attachments'), '附件'].filter(Boolean))];
 }
@@ -20817,6 +21319,10 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
   
   
   
+  // ⚠️ 2026-09-28 附件收尾：这里的根目录也**不许写死**（原先是 `'附件/'`）——
+  //   写死的后果是"候选集永远为空"，于是盘上明明还在的附件全被算成"她本地删了"（真的删过一次）。
+  //   `entity.local_path` 写的是**当前附件层根目录**下的路径（见 `conversationAssetPaths().attachments`），
+  //   所以这里认 `attachmentRoots()`（当前那个 + 老库那个旧名字）就对了。
   const allFiles = paths.map(normalizePath).filter((p) => !p.endsWith('/') && Boolean(attachmentPathRoot(p)));
   const fileSet = new Set(allFiles);
   const auto_notes=[]; const moves=[]; const deletions=[]; const modifications=[]; const additions=[]; const archive_needed=[];
@@ -20828,6 +21334,8 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
 
 
 
+  /* ⚠️ 2026-09-28 附件收尾（施工单 §7）：**"读不出来"是事实，不是要她做的决定。**
+     所以一件"读不出来"会把**同一条对话的全部明确事实一起冻住**（施工单 §7 点名的那个毛病）。 */
   const unreadable=[];
   const observedByEntity = new Map();
   const quick = mode === 'quick';
@@ -20856,6 +21364,8 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
 
     
     
+    // Quick Reconcile intentionally stops at path/existence facts. Stable attachment
+    // bytes are not re-read or re-hashed during ordinary sync.
     if (quick) continue;
     const expectedHash = currentAttachmentHash(entity);
     if (expectedHash) {
@@ -20865,6 +21375,7 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
         else if (entity.source !== 'human' && entity.status === 'saved' && !entity.platform_original_path) archive_needed.push({ entity_id:entity.entity_id, path:observed, sha256:actualHash, type:'attachment-platform-backup', reason:'旧资料库平台附件尚无不可变原件副本，需要补建' });
       } catch (error) {
         
+        // 文件在、只是这次读不出来 → 记成**修复事实**（不是要她决定的事，见上面 `unreadable` 那段）
         unreadable.push({ entity_id:entity.entity_id, type:'attachment-unreadable', path:observed, reason:error.message || String(error) });
       }
     }
@@ -20906,12 +21417,20 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
   
   
   
+  // Relation refs are a separate lifecycle from both the Conversation placement
+  // vector and canonical attachment bytes. Only inspect refs while the attachment
+  // view itself is still present; if the whole view vanished, the fourth
+  // Conversation vector owns that intent instead of synthesizing N ref deletes.
   const relationChanges = [];
   const viewDirectory = normalizePath(pathFromIndex(entry, 'attachments'));
   
   
   
   
+  // ⚠ 2026-09-15 修：这里原来只认**旧名字**（`00_附件索引.json` + `.aicf-ref`），
+  // 而当前规范是 `00 附件清单.json` + `.YL` → 当前库那个 if 根本进不去，
+  // relation_changes 恒为空，"删掉名字牌 = 这个对话不再引用它"**实际从未生效**。
+  // 两种名字都要认：新库必须生效，老库继续兼容。
   const viewMarkers = viewDirectory
     ? [`${viewDirectory}/00 附件清单.json`, `${viewDirectory}/00_附件索引.json`]
     : [];
@@ -20919,6 +21438,7 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
   if (viewDirectory && viewMarkers.some((marker) => normalizedPaths.includes(marker))) {
     const currentRefIds = [];
     
+    // 读不出来的名字牌有几张 —— 见下面那条判据，它决定"这一轮到底能不能谈关系变化"
     let unreadableRefs = 0;
     for (const refPath of normalizedPaths) {
       if (!refPath.startsWith(`${viewDirectory}/`)) continue;
@@ -20945,6 +21465,9 @@ async function attachmentAudit(io, entry, paths, cryptoImpl = globalThis.crypto,
 
 
 
+    /* ⚠️ 2026-09-28 附件收尾（施工单 §7）：**有一张牌子读不出来，就证明不了"哪一条关系没了"。**
+       **证据不完整就不许下"她删了"的结论**。坏牌子本身已经进了 auto_notes ——
+       上面那张卡片就是问她的地方；在她处理掉之前，这里**一条关系变化都不产出**。 */
     if (unreadableRefs === 0) {
       relationChanges.push(...classifyAttachmentReferenceChanges({ conversation_uid:uid, previous:previousRefIds, current:currentRefIds }));
     }
@@ -20994,6 +21517,8 @@ function foldersFromPaths(paths, root, pathEntries = null) {
     const parts = rest.split('/').filter(Boolean);
     const ext=layerContentExtension(kind);
     const knownKind=kinds?.get(path)||'';
+    // Real FileSystemHandle identity wins. The suffix rule remains only for old/fake IO
+    // that cannot tell a directory named foo.json from a real JSON file.
     const isFile=knownKind ? knownKind === 'file' : Boolean(ext)&&path.toLowerCase().endsWith(ext.toLowerCase());
     const limit = isFile ? parts.length - 1 : parts.length;
     for (let i=1;i<=limit;i++) out.add(parts.slice(0,i).join('/'));
@@ -21012,9 +21537,9 @@ function folderHasContent(paths, root, folder, pathEntries = null) {
   });
 }
 function trackedFolderKinds(){return layerNumbering.currentOrder().filter((kind)=>['json','markdown','pdf','word'].includes(kind));}
-/* [REV-2026-10-08] 用户 2026-10-08 锁定：「空文件夹 → 插件在**其它所有层（含附件层）**都建同名文件夹」。
-   `trackedFolderKinds()` 只管**内容层**（json/markdown/pdf/word），所以这里单独把**附件层**也算进来：
-   镜像目标 = 全部内容层 + 附件层，去掉"这一格已经出现过的那一层"。 */
+// [REV-2026-10-08] 用户 2026-10-08 锁定：「空文件夹 → 插件在**其它所有层（含附件层）**都建同名文件夹」。
+//   `trackedFolderKinds()` 只管**内容层**（json/markdown/pdf/word），所以这里单独把**附件层**也算进来：
+//   镜像目标 = 全部内容层 + 附件层，去掉"这一格已经出现过的那一层"。
 function mirrorTargetKinds(presentKind = ''){
   const kinds=[...trackedFolderKinds(),'attachments'];
   return [...new Set(kinds)].filter((kind)=>kind&&kind!==presentKind&&Boolean(rootForKind(kind)));
@@ -21039,8 +21564,9 @@ function folderSnapshot(scan, ignoredFolders = null) {
   const kinds=trackedFolderKinds();
   const byKind=Object.fromEntries(kinds.map((kind)=>[kind,foldersFromPaths(scan.paths,rootForKind(kind),scan.path_entries)]));
   const all=new Set(kinds.flatMap((kind)=>[...byKind[kind]]));
-  // ⚠️ 2026-10-06：被"忽略"的目录不进基线。
-  // 进了基线它就不再是"从没有变成有"，取消忽略之后永远报不出来（死锁）。
+  /* ⚠️ 2026-10-06：被"忽略"的目录不进基线。
+     基线一旦记下它，它就不再是"从没有变成有"，
+     取消忽略以后 detectFolderChanges 永远报不出来 —— 那个文件夹就再也回不到待处理。 */
   if(ignoredFolders) for(const folder of ignoredFolders) all.delete(folder);
   return {schema_version:'2.0',updated_at:null,layers:kinds,folders:Object.fromEntries([...all].sort().map((folder)=>[folder,Object.fromEntries(['json','markdown','pdf','word'].map((kind)=>[kind,Boolean(byKind[kind]?.has(folder))]))]))};
 }
@@ -21066,13 +21592,13 @@ function detectFolderChanges(previous, scan, rulesState, projectNames = new Set(
       if(system.has(folder)){
         for(const missingKind of missingKinds)changes.push({type:'create-mirror',folder,present_in:presentKind,create_in:missingKind,create_root:rootForKind(missingKind),automatic:true,reason:'系统/自命名规则目标需要在已启用格式层保持同一逻辑目录'});
       }else if(!ignored.has(folder)&&!folderHasContent(scan.paths,presentRoot,folder,scan.path_entries)){
-        /* [REV-2026-10-08] 用户 2026-10-08 锁定（**空文件夹 = auto，不进待处理**）：
-           「只要某一层多了个空夹（名字 X），插件**在其它所有层（含附件层）都建同名文件夹**（自动补齐镜像）；
-             **有内容一律不动**；**不进待处理**。」
-           所以原来那条 `decide-empty-folder`（问"哪条规则的落点"）整条撤掉，改成**逐层补镜像**：
-           每个缺这一格的目标层各发一条 `create-mirror`（`automatic:true`），由 `automaticSettle` 直接建。
-           附件层（`rootForKind('attachments')`）**也算一层**（用户原话点名"含附件层"）。
-           这里**只建空目录，不搬任何文件**（`folderHasContent` 已保证这一格在这一侧没有内容）。 */
+        // [REV-2026-10-08] 用户 2026-10-08 锁定（**空文件夹 = auto，不进待处理**）：
+        //   「只要某一层多了个空夹（名字 X），插件**在其它所有层（含附件层）都建同名文件夹**（自动补齐镜像）；
+        //     **有内容一律不动**；**不进待处理**。」
+        //   所以原来那条 `decide-empty-folder`（问"哪条规则的落点"）整条撤掉，改成**逐层补镜像**：
+        //   每个缺这一格的目标层各发一条 `create-mirror`（`automatic:true`），由 `automaticSettle` 直接建。
+        //   附件层（`rootForKind('attachments')`）**也算一层**（用户原话点名"含附件层"）。
+        //   这里**只建空目录，不搬任何文件**（`folderHasContent` 已保证这一格在这一侧没有内容）。
         for(const targetKind of mirrorTargetKinds(presentKind)){
           const targetRoot=rootForKind(targetKind);
           if(!targetRoot)continue;
@@ -21081,13 +21607,22 @@ function detectFolderChanges(previous, scan, rulesState, projectNames = new Set(
       }
     }else if(presentKinds.length===kinds.length&&kinds.length){
       const wasAbsent=kinds.every((kind)=>!before[kind]);
-      /* [REV-2026-10-08] 用户定「**新建目录 = 新增向量**」→ `automatic:true`，走自动（新后端的 move / create-mirror / relocate_assets 已支持），不再问用户登记还是忽略。 */
+      /* [REV-2026-10-08] 用户定「**新建目录 = 新增向量**」→ `automatic:true`，走自动
+         （新后端的 move / create-mirror / relocate_assets 已支持），不再问用户登记还是忽略。 */
       if(wasAbsent&&!system.has(folder)&&!ignored.has(folder)&&!projectNames.has(folder))changes.push({type:'new-folder',folder,present_in:kinds.join(','),automatic:true,reason:'检测到新的逻辑文件夹 = 新增向量，自动收掉'});
+      // ⚠️ 这里发出的 `present_in` / `missing_in` / `create_in` 是**kind**（`'json'` / `'markdown'`），
+      //   不是目录名 —— 与执行器（`createFolderMirror` / `deleteEmptyLogicalFolder`）**同一个词表**（见文件头那段）。
     }
   }
   return {changes,snapshot:now};
 }
 
+// 「这一趟扫本体看到了什么」——**按事实分类报数**（2026-09-19，审计 F06 的后半）。
+//   为什么要有它：扫描器本来就会把本体分成
+//   搬走/改名（`move-or-rename`）、本体被改过（`content-edited`）、找不到了（`missing`）、
+//   文件库里没人认领的（`new-untracked`）—— 可这些**只有扫描器自己知道**，
+//   以前既不上报也不进任何界面 = "有入没有出"（她的原话：**功能写完要问一句"她怎么看到"**）。
+//   ⚠️ `same`（对得上、什么都没变）**不算变化**；`checked` 才是"这一趟看过多少件"，两者分得开。
 const CONTENT_KINDS = { 'move-or-rename':'moved', 'content-edited':'edited', missing:'missing', same:'same' };
 function summarizeContentScan(content = {}) {
   const changes = Array.isArray(content?.changes) ? content.changes : [];
@@ -21101,6 +21636,7 @@ function summarizeContentScan(content = {}) {
   summary.changed = summary.moved + summary.edited + summary.missing + summary.untracked;
   return summary;
 }
+// 她能看懂的一句话。没有变化就**返回空串**（不许编一句"一切正常"来占位）。
 function contentScanNote(summary) {
   if (!summary || !summary.changed) return '';
   const parts = [];
@@ -21115,6 +21651,9 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
   
   
   
+  // Compatibility facade. The orchestration now lives in the local-library core;
+  // this module retains the low-level scanners/classifiers used by that core.
+  // conversationUids：只审这几条（"我就要保存这几条"用），不传 = 全库（老行为）。
   const { createLocalLibraryCore } = require('../library/local-library-core');
   const core = createLocalLibraryCore({ io });
   
@@ -21124,11 +21663,21 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
   
   
   
+  // ⚠️ 2026-09-19 修审计 F06：**日常检查也要扫"附件本体"**。
+  //   新版本体的磁盘扫描（`scanAttachmentContentStore`：真身被移动/改名/改动/丢失/未登记）
+  //   一直存在，`core.scanChanges()` 也会调它 —— 可**日常检查走的是 `core.scanLocal()`**，
+  //   于是她在文件管理器里把 `20_文件库/某文件` 改个名，普通检查**变化数是 0**（什么都看不见）。
+  //   现在：全库检查时把那一趟也跑上，结果挂在 `content_changes` 上（老字段一个都不少）。
+  //   ⚠️ 只审"这几条对话"的局部检查**不跑它**（本体的扫描是全库的）—— 并且**如实说出来**
+  //     （`content_scan: 'skipped-scoped'`），免得被读成"我扫过，没问题"。
   if (conversationUids) {
     const local = await core.scanLocal({ index, rulesState, mode, onProgress, conversationUids });
     
     
     
+    // ⚠️ 局部检查（"就这几条"）**照样查这几条的正文**（2026-09-19，GPT 独立复核指出的 F23 缺口）：
+    //   本体的全库扫描跳过（那是全库的活），但"你选的这几条正文改过没有"**必须**查 ——
+    //   否则她改完正文去做"选择导出"，这条链上没人在看。
     const body_scan = scanBodies
       ? await require('./conversation-content-scan').scanConversationBodyChanges({ io, index: local.index, conversationUids, onProgress })
       : null;
@@ -21137,6 +21686,9 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
   
   
   
+  // 同一趟检查里的第二遍（深检查自动处理完之后的复查）**不重扫本体**：
+  //   第一遍已经把那几件记账落盘了，第二遍再扫只会得到一排 `same` —— 既白等，还会把第一遍的结论抹掉。
+  //   跳过时**如实标 `skipped-same-check`**（不许拿它冒充"扫过、没问题"）；结论由调用方从第一遍并回来。
   if (!scanContent) {
     const local = await core.scanLocal({ index, rulesState, mode, onProgress, conversationUids });
     return { ...local, content_changes: null, content_summary: null, content_scan: 'skipped-same-check', library_health: null, library_health_text: null };
@@ -21156,6 +21708,8 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
 
 
 
+  /* ── 「本地文件库体检」并进检查变化（2026-09-28 附件收尾 · 施工单 §9 / 章程 §14）──────────
+       数"这一格现在有多少个文件"。数不到就如实交 null，**不许报 0**。 */
   const library_health_paths = await libraryRootListing(io);
   const { libraryLocalHealth, libraryLocalHealthText } = require('../assets/library-local-health');
   const library_health = libraryLocalHealth({ scan: scanned.content, registry: scanned.registry, libraryPaths: library_health_paths });
@@ -21164,6 +21718,11 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
   
   
   
+  // ⚠️ 2026-09-19 补审计 F23 的最后一块（**人工正文改动**）：
+  //   到这一版为止，日常检查覆盖了"对话位置 / 附件本体 / 目录变化"，**唯独"你在文件管理器里改过正文"没进去** ——
+  //   日常检查会报"变化 0 / content_scan: ran"，而正文改动只有"保存/提取那条链"才会看（审计 F23 的验收里
+  //   本来就写着"人工内容"）。所以这里把那一趟也跑上：**先按账本记的大小+时间戳比**（两次 stat，不读内容），
+  //   对不上才真读那几条；有上限、超了如实说"还剩多少"（绝不能让"打开面板"变成读几百条正文）。
   const body_scan = scanBodies
     ? await require('./conversation-content-scan').scanConversationBodyChanges({ io, index: scanned.local?.index || index, onProgress })
     : null;
@@ -21175,6 +21734,7 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
     content_note: contentScanNote(content_summary),
     content_scan: 'ran',
     
+    // 「本地文件库体检」——并进检查变化的那一份（施工单 §9）。附件页不再有它自己的入口。
     library_health,
     library_health_text: libraryLocalHealthText(library_health),
     body_scan,
@@ -21186,6 +21746,8 @@ async function auditLocalLibrary(io, { index=null, rulesState=null, mode='deep',
 
 
 
+/* 数 `20_文件库` 里现在有多少个文件。
+   ⚠️ 列不到 → 交 null（"没数到"），**绝不当成 0**（把"不知道"说成"没有"是这个项目的血债）。 */
 async function libraryRootListing(io) {
   try {
     if (typeof io?.listDir !== 'function') return null;
@@ -21208,33 +21770,33 @@ module.exports={ INDEX_PATH,FOLDER_STATE_PATH,MAJOR_KINDS,ROOT_BY_KIND,rootForKi
 
 'use strict';
 
-
+// 错的话术只有一处（见 runtime/error-report.js 的模块头）：人话 / 你的东西动没动 / 一条出路。
 const errorReport = require('../runtime/error-report');
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// organizer.js — 「哪些对话的位置跟规则对不上」（2026-09-16 补，对齐 2.9.85 的 organizer）
+//
+// ⚠️ 2026-10-01（她定的 E8）：**规则页那颗「看看哪些对话位置对不上」按钮已经去掉** ——
+//   理由（库外《已冻结的决定_2026-09-22.md》E8 的原话）：
+//   「**建规则/改规则本来就会自动搬，那个清单不该有东西可列**」。
+//   ⚠️ **但这个模块必须留着**：待处理里那颗「看一下会怎么整理」（她 2026-09-29 定的第 4 批：
+//   选最终落点 → 看一眼 → 确认整理）调的就是 `organizerIssues`（`closure-pending-decision-buttons`
+//   的 PENDBTN-002 钉着"那一支只许调它"）。
+//   同一条引擎、两扇门：**只判掉了其中一扇**，别把这一份也顺手删了。
+//
+// 为什么要有它（用户 2026-09-16 的硬规矩："2.9.85 有的功能，3.0 必须都要有"）：
+//   2.9.85 的管理页有一个「**查看需要整理的对话**」：把"位置和规则对不上"的对话**列出来**，
+//   由她逐个决定最终分类（源码证据：`organizerIssuesFromAudit295` / `data-role="organizer"` / 界面文案
+//   "这个文件夹中没有需要按 conversation_id 整理的对话"）。
+//   3.0 以前只有"动作"那一半（`reclassifyLocalConversations` 会真的搬），**没有"先列出来给你看"那一半** ——
+//   于是她一按保存规则，库就被搬了，事前不知道会动哪些。
+//
+// 这个模块只做**只读盘账**：按当前规则算出每条对话"应该在哪"，跟它"现在在哪"比一比，把对不上的列出来。
+// 一个字都不写。要不要搬、搬哪些，由她看着这份清单决定（搬的动作仍然是 `reclassifyLocalConversations`）。
 
 const { resolveClassification } = require('./rules');
 
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/'); }
 
-
+// 这条对话现在算在哪个文件夹（没分类信息就算"未归类"，跟落位规则一致）
 function currentFolderOf(entry) {
   const classification = entry?.classification || null;
   const folder = normalizePath(classification?.folder || '');
@@ -21242,9 +21804,9 @@ function currentFolderOf(entry) {
   if (classification?.kind && classification.kind !== '未归类') {
     return [classification.kind, classification.name].filter(Boolean).join('/');
   }
-  
-  
-  
+  // ⚠️ 2026-10-01（她定的"备用电源"那条）：这一格只是**兜底**（分类信息不在时从文件名推"它现在在哪个文件夹"）。
+  //   以前只认 `json_path` —— 她**只留原始**的库里那一格是空的，推出来永远"未归类"，判定就失真了。
+  //   现在按"她留着的那几层里随便一条路径"推（原始永远在）。
   const anyPath = entry?.json_path || entry?.markdown_path || entry?.raw_path
     || entry?.paths?.json || entry?.paths?.markdown || entry?.paths?.raw || '';
   const subdir = normalizePath(anyPath).split('/').slice(1, -1).join('/');
@@ -21258,15 +21820,15 @@ function targetFolderOf(classification) {
   return [classification.kind, classification.name].filter(Boolean).join('/');
 }
 
-
-
-
-
-
-
-
-
-
+/**
+ * 列出"位置和规则对不上"的对话（**只读**）。
+ *   io            —— 不需要；这里只读 index + 规则（io 留着是为了以后要读盘时不改签名）
+ *   index         —— 账本
+ *   rulesState    —— 当前规则（readRules 的结果）
+ *   conversationUids —— 只看这几条（选区重活用）
+ *   limit         —— 最多列几条（0 = 不限；`issue_count` 永远是真实总数）
+ * 返回 { checked, managed, issue_count, issues:[{uid, conversation_id, title, current_folder, target_folder, reason}], truncated }
+ */
 async function organizerIssues({
   io = null,
   index = null,
@@ -21281,9 +21843,9 @@ async function organizerIssues({
   let checked = 0;
 
   for (const [uid, entry] of rows) {
-    if (!entry || entry.local_state === 'deleted') continue;   
+    if (!entry || entry.local_state === 'deleted') continue;   // 回收站里的不算
     managed += 1;
-    if (!entry.conversation_id) continue;                       
+    if (!entry.conversation_id) continue;                       // 没有平台身份，规则无从谈起
     checked += 1;
     let target = null;
     try {
@@ -21292,12 +21854,12 @@ async function organizerIssues({
       issues.push({ uid, conversation_id: entry.conversation_id, title: entry.title || '', current_folder: currentFolderOf(entry), target_folder: '', reason: '规则解析失败', error: errorReport.friendlyError(error) });
       continue;
     }
-    
-    
-    
+    // 比的是**"在哪"**（文件夹），不是整份 classification：
+    //   classification 里还带着 file_title / rule_id 这些"跟位置无关"的东西，
+    //   拿整份比会把"位置明明一样"的对话也报进清单（真实坑：第一次写这版就踩了）。
     const currentFolder = currentFolderOf(entry);
     const targetFolder = targetFolderOf(target);
-    if (currentFolder === targetFolder) continue;               
+    if (currentFolder === targetFolder) continue;               // 对得上 → 不进清单
     issues.push({
       uid,
       conversation_id: entry.conversation_id,
@@ -21381,8 +21943,8 @@ function directoryRows(paths = [], pathEntries = null) {
     if (knownKind === 'file') rest = rest.slice(0, -1);
     else if (!knownKind && isFilePathForKind(path, kind)) rest = rest.slice(0, -1);
     else if (!knownKind) {
-      // Legacy/fake IO exposes only strings. Keep its conservative fallback, but never
-      // use a filename-looking suffix to override a real FileSystemHandle kind.
+      // 老测试夹具只有路径字符串时才保留扩展名兜底；真实扫描一旦有
+      // FileSystemHandle.kind，就绝不再拿文件名后缀猜目录身份。
       const isParent = normalized.some((other) => other !== path && other.startsWith(`${path}/`));
       const leaf = rest.at(-1) || '';
       if (!isParent && /\.[A-Za-z0-9]{1,8}$/.test(leaf)) continue;
@@ -21852,6 +22414,8 @@ function affectedConversationUids(index,beforeRules,afterRules){
 async function readRules(io) {
   
   
+  // 走共享的状态读取：文件不存在或**内容损坏**（断电可能把它写成全 0）都给空规则，绝不抛。
+  // 以前这里裸 JSON.parse，坏文件会直接把整条链打断。
   const result = await readStateJson(io, RULES_PATH);
   return result.status === 'ok' ? normalizeRulesState(result.value) : emptyRulesState();
 }
@@ -21876,6 +22440,12 @@ function rulesFolderKey(value){return String(value||'').replace(/\\/g,'/').repla
 
 
 
+/* ⚠️ 她 2026-09-30：「**他们最后的交汇点就是这个规则**。如果这个规则建了，那它那个忽略就会消失，这样子才比较符合逻辑」
+   —— 所以：**不管这条规则是从「忽略」里点「登记规则」进来的，还是你自己跑到「分类规则」里新建的**，
+   只要它**已经管住了原来被你忽略的那类东西**，那条忽略就顺手摘掉。
+   （以前只认 seed 那一路：自己新建同名分类时，忽略记录里会永远躺着一条已经解决的事。）
+   两处判据都**只认完全相等**（目录按路径全等、网页命名按 命名标记+连接符 全等），不做前缀模糊匹配 ——
+   宁可漏摘，也不许把一条她还想留着的忽略给吞掉。 */
 function dropIgnoredCoveredByRule(next,rule){
   const target=rulesFolderKey(ruleTargetFolder(rule));
   if(target)next.ignored_folders=normalizeIgnoredFolders((next.ignored_folders||[]).filter(value=>rulesFolderKey(value)!==target));
@@ -21938,28 +22508,28 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// title-candidates.js — 「从网页标题猜出来的候选」的**唯一判据**
+//   （她 2026-09-30 定的 UI 七条里，第 ④ 条差的那一处）
+//
+// 她定的是什么：扫出来的候选**原来只活在分类规则那一屏**（`data-title-candidates`）。
+//   她要的是：**那批候选也属「待处理」**，闭环跟别的待处理一样 ——
+//   **登记成分类规则 → 这条消（它对应的忽略也跟着消）；忽略这一类 → 进「忽略」**。
+//
+// 为什么这份记录要**落盘**（而不是每次现扫一遍）：
+//   扫候选要**联网**（要去读平台那份对话清单），而按她定的口径（§N1）
+//   「管理 = 只管本地磁盘上的东西。整个插件里，只有『导出』会联网」——
+//   `checkChanges`（管理站那条链）**一个字节都不许联网**。
+//   所以分工是：
+//     · 她点「检查网页标题」→ **那一下才联网**、取回网页标题 → 用本模块算一遍候选 → **把用到的标题记在库里**；
+//     · `checkChanges` → **只读这份本地记录**、用**同一套判据**重新推候选 → 变成待处理项。
+//   两边用的是同一个函数（都在本模块），所以不会出现"两处算得不一样"。
+//
+// ⚠️ 红线（本模块的职责边界）：
+//   · 只做「算候选」+「记/读这份记录」；**不动盘上的对话、不联网、不写规则**。
+//   · 登记与忽略那两条路**不是这里**：走的是现成的
+//     `appController.ignoreRemoteTitleFormat` 与 `openRule(...,{source:'remote-title'})`。
+//   · 这份记录只是**镜子**（丢了、坏了都只是"暂时看不到候选"，
+//     她再点一次「检查网页标题」就补回来），所以读坏了按空处理、绝不抛。
 
 const { readStateJson, writeStateJsonWithBackup } = require('../storage/state-json');
 const { META_TITLE_CANDIDATES_PATH } = require('../storage/meta-paths');
@@ -21971,13 +22541,13 @@ const {
 } = require('./rules');
 
 const TITLE_CANDIDATES_SCHEMA_VERSION = 1;
-const MAX_TITLES = 2000;          
+const MAX_TITLES = 2000;          // 一份记录最多记这么多条标题（超了如实标 truncated，不假装扫全了）
 const MAX_TITLE_LENGTH = 300;
-const MAX_EXAMPLES = 3;           
+const MAX_EXAMPLES = 3;           // 每一条候选给她看几个例子（跟界面上原来那几个对齐）
 
-
-
-
+// 「这条网页标题像不像一条命名规则」：只认"开头一个标记 + 一个连接符 + 后面还有内容"。
+// 判据原本长在 app-controller 里（`inferRemoteTitleCandidate`），2026-09-30 收到这一处 ——
+//   因为现在**扫描与待处理两处都要用它**，各写一份必然长歪。
 function inferTitleCandidate(title) {
   const text = String(title || '').trim();
   let match = text.match(/^([A-Z][A-Z0-9]{0,15})(\s+|[-/_：:])(.+)$/);
@@ -21987,10 +22557,10 @@ function inferTitleCandidate(title) {
   return { field: match[1].toUpperCase(), connector, example: text };
 }
 
-
-
-
-
+// 一条候选的身份：**命名标记 + 连接符完全相等**才算同一条，不做前缀模糊匹配
+//   —— 宁可漏合并，也不许把两条不同的建议并成一条。
+// ⚠️ 判据**直接复用"忽略记录"那一条**（`ignoredTitleFormatKey`），不另写一份：
+//   候选与忽略必须是同一把尺子量出来的，否则会出现"忽略了却还来问你"这种对不上的事。
 function titleCandidateKey(field, connector) {
   return ignoredTitleFormatKey(field, connector);
 }
@@ -22008,10 +22578,10 @@ function normalizeTitleList(titles) {
   return out;
 }
 
-
-
-
-
+// ── 判据本体：一批网页标题 + 现在的规则/忽略 → 还没被管住的候选 ──────────────
+// 排除两类（**都按"现在"的规则算**，所以规则一建/一忽略，这条候选当场就没了）：
+//   ① 已经有分类规则管得住它（`classifyTitle`）；
+//   ② 她已经忽略过这一类（`ignored_title_formats`）。
 function titleCandidateGroups(titles, rulesState = {}, { includeIgnored = false } = {}) {
   const rules = Array.isArray(rulesState?.rules) ? rulesState.rules : [];
   const ignored = new Set(
@@ -22033,7 +22603,7 @@ function titleCandidateGroups(titles, rulesState = {}, { includeIgnored = false 
   return [...groups.values()].sort((a, b) => b.count - a.count || a.field.localeCompare(b.field));
 }
 
-
+// 一条候选 → 待处理里的一项（按钮只有两颗，界面那边按 `type` 分派）。
 function titleCandidatePendingItem(group = {}) {
   const field = String(group.field || '').trim();
   const connector = String(group.connector ?? '');
@@ -22054,7 +22624,7 @@ function titleCandidatePendingItems(groups = []) {
   return (Array.isArray(groups) ? groups : []).map(titleCandidatePendingItem).filter((item) => item.field);
 }
 
-
+// ── 那份本地记录 ─────────────────────────────────────────────────────────
 function emptyTitleCandidateState() {
   return {
     schema_version: TITLE_CANDIDATES_SCHEMA_VERSION,
@@ -22080,7 +22650,7 @@ function normalizeTitleCandidateState(value) {
   };
 }
 
-
+// 读那份记录：**坏文件绝不抛**。带状态的版本（`readTitleCandidateScan`）如实告诉调用方坏没坏。
 async function readTitleCandidateState(io) {
   const scan = await readTitleCandidateScan(io);
   return scan.state;
@@ -22097,9 +22667,9 @@ async function readTitleCandidateScan(io) {
   return { status: 'corrupt', state: emptyTitleCandidateState(), message: result.message || '状态文件内容坏了。' };
 }
 
-
-
-
+// 「检查网页标题」跑完那一下：把**用到的标题**记在库里。
+// 记的是标题本身（不是算好的候选）：这样她之后建规则 / 加忽略，
+// `checkChanges` 用同一套判据重推时**当场就变了**，不用回去重扫。
 async function recordTitleCandidateScan(io, { titles = [], sourceScope = null, completeness = null, now = () => new Date().toISOString() } = {}) {
   const raw = Array.isArray(titles) ? titles.map((value) => String(value ?? '').trim()).filter(Boolean) : [];
   const next = {
@@ -22114,7 +22684,7 @@ async function recordTitleCandidateScan(io, { titles = [], sourceScope = null, c
   return next;
 }
 
-
+// `checkChanges` 那一处用：**只读本地**、重新推候选（一个字节都不联网）。
 async function titleCandidateGroupsFromLibrary(io, rulesState = {}) {
   const scan = await readTitleCandidateScan(io);
   return {
@@ -22502,18 +23072,18 @@ async function runV293Migration({
   if (!io || typeof io.read !== 'function' || typeof io.write !== 'function' || typeof io.remove !== 'function') throw new Error('migration io.read/write/remove required');
   if (typeof fetchFresh !== 'function') throw new Error('fetchFresh is required');
 
-  
-
-
-
-
-
+  /* ⚠️ 2026-10-01（她定的"四层同级"）：**这一趟的层目录名按"目标库自己的设置"来读一次**。
+     为什么要在这里明说：`conversationAssetPaths` 拼出来的四层路径，靠的是 `layer-numbering` 里
+     那份"当前顺序"（全局的）。接老库这一趟要落 raw + json + markdown 三层 ——
+     要是这一趟不先复位/读一次，它就继承了**同一个页面会话里上一次**（比如她刚在别的库改过顺序）
+     留下的那份顺序，于是"这一层没有落点"→ 提交时当场报 `missing final path`，整趟搬不动。
+     接老库的目标库是**新建的**（设置就是默认那三样），读出来就是默认 —— 跟盘上的样子一致。 */
   const { readLibraryStructure } = require('../library/library-structure');
   const structureForMigration = await readLibraryStructure({ io });
   require('../library/layer-numbering').setCurrentOrder(structureForMigration.layer_order);
-  
-
-
+  /* ⚠️ 2026-10-01：**「门外有没有自命名」也复位一次**（同上一条的理由：不许继承同一个会话里上一次留下的）。
+     接老库的目标库是**新建的**（轴是默认那条，那份状态只在项目轴下才有意义）→ 复位成"没有"；
+     接完库之后第一次 `requireCurrent` 会按目标库现算一次。 */
   /* ⚠️ 2026-10-07：迁移过程也会算摆放（下面 400/472 行），所以「未归类」开关也得先设好。 */
   {
     const plan = require('../sync/path-plan');
@@ -22784,18 +23354,18 @@ function rawMessageFor(archive, messageId) {
   return archive?.raw?.mapping?.[messageId]?.message || null;
 }
 
-
-
-
-
-
+// 2.9.85 真机实测的两种消息形状（282 个 01_JSON / 283 个 .raw.json 全库里数的）：
+//   形状一 · 01_JSON（clean JSON）：{role, text, created_at(数字纪元), files}   —— 没有 message_id
+//   形状二 · .raw.json（标准化档案）：{message_id, role, occurred_at, content:"字符串", files, model}
+// 老转换器只认"有 message_id + content 是字符串"，碰上形状一会把**每条消息都跳过**，
+// 转出一个 messages=[] 的空对话——不报错，等于把对话掏空（真机 279/279 事故的根源一环）。
 function legacyMessageText(legacyMessage) {
   if (typeof legacyMessage?.content === 'string' && legacyMessage.content) return legacyMessage.content;
   if (typeof legacyMessage?.text === 'string' && legacyMessage.text) return legacyMessage.text;
   return '';
 }
-
-
+// 没有 message_id 的老格式（形状一）要自己造一个**稳定**的：同一条消息转两次必须同一个 id，
+// 否则每次同步都会被当成新消息，人工编辑/历史救援全部错位。
 function synthesizedLegacyMessageId(archive, legacyMessage, position) {
   const conversationId = String(archive?.conversation_id || '');
   const role = String(legacyMessage?.role || '');
@@ -22803,7 +23373,7 @@ function synthesizedLegacyMessageId(archive, legacyMessage, position) {
   const text = legacyMessageText(legacyMessage).slice(0, 96);
   return `legacy_msg_${stableToken(`${conversationId}|${position}|${role}|${stamp}|${text}`)}`;
 }
-
+// 2.9.85 的 created_at 是数字纪元（真机样例 1788509604.253），转成 ISO 才和 3.0 的 occurred_at 对齐。
 function isoFromLegacyStamp(value) {
   if (value == null || value === '') return null;
   if (typeof value === 'string') {
@@ -22899,8 +23469,8 @@ function legacyArchiveToStandardConversation(archive, { sourceState = 'unknown' 
     messages.push(normalized);
   }
 
-  
-  
+  // 防"掏空"自检：库里明明有 user/assistant 消息，转出来却一条都不剩 → 宁可如实报错，
+  // 也不许返回一个"空对话"冒充成功（真机事故就是把空对话写回去，比报错坏得多）。
   if (visibleCandidates > 0 && messages.length === 0) {
     const error = new Error(`legacy conversion would erase every message: ${conversationId}`);
     error.code = 'legacy_conversion_would_erase_messages';
@@ -22939,10 +23509,10 @@ function legacyArchiveToStandardConversation(archive, { sourceState = 'unknown' 
   return assertStandardConversation(result);
 }
 
-
-
-
-
+// 判断一份 JSON 是不是"老格式（2.9.x）的对话文件"。
+// 判据取严：必须是 {conversation_id, messages[]}，每条消息要有 user/assistant 角色，
+// 且正文在 text（01_JSON 形状）或 content 是字符串（.raw.json 档案形状）——
+// 这样"标准格式但被写坏"的文件不会被误判成老格式而蒙混过关。
 function looksLikeLegacyConversation(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (value.platform && value.attachments && value.capture) return false;
@@ -23008,28 +23578,28 @@ module.exports = {
 },
 "src/pdf/markdown-to-pdf.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// markdown-to-pdf.js —— **03_PDF 那一层**：把 Markdown 渲染成真正的 PDF 字节
+//
+// 来源与身份（必须留着，方便以后对账）：
+//   · 实现**逐字节来自 2.9.85**（用户 2026-09-16 拍板"2.9.85 有的功能 3.0 必须都要有"）：
+//     `AI_Chat_Flow_v2.9.85_KaTeX候选_行内公式修复_v3视图_空目录误升级修复.user.js` 第 3277~3747 行，**没有改一行算法**。
+//   · 生成方式：`node tools/port-pdf-from-2985.cjs --apply`。**不要手改这个文件**——
+//     要改就改生成脚本，或者在 3.0 里另写一层包住它（改了就跟 2.9.85 对不上了）。
+//   · 它做什么：Markdown → 排版到 Canvas（A4 尺寸光栅化）→ 分页 JPEG → 手拼 PDF-1.4；
+//     公式（`$…$` / `$$…$$`）走内嵌 KaTeX → SVG foreignObject → Image → Canvas 位图，按行高/基线内联；
+//     KaTeX 失败/超时会退回"等宽字体原样画 LaTeX"，**保证内容不丢**。
+//   · 指纹：产出的 PDF 头部写 `%AIChatFlow-Renderer:<渲染版本>` + `%AIChatFlow-KaTeX:0.16.27`；
+//     以后渲染版本变了，靠这个指纹判断"旧 PDF 要重建"。
+//
+// 为什么要把 document / Image / atob 做成可注入：
+//   · 真机上是浏览器环境，默认就取全局的（行为与 2.9.85 完全一致）；
+//   · 测试/预演里可以传替身（假 Canvas），这样"排版→分页→拼 PDF"这段逻辑在 Node 里也能跑结构核对。
 (function (module, exports, require) {
 'use strict';
 
 const KaTeX = require('./vendor/katex-0.16.27');
 
-
+// 渲染版本（与 2.9.85 同名同值：指纹要对得上，否则会被判成"旧 PDF 要重建"）
 const VIEW_RENDER_VERSION_2983 = 'clean-chat-pdf-katex-v4-table';
 
 function createPdfRenderer({ document: documentImpl = globalThis.document, Image: ImageImpl = globalThis.Image, atob: atobImpl = globalThis.atob } = {}) {
@@ -23393,7 +23963,7 @@ function createPdfRenderer({ document: documentImpl = globalThis.document, Image
             console.warn('[AI 对话流转] KaTeX 无法解析公式，保留原始 LaTeX：',tex,error);
             return katexFormulaFallbackBitmap(tex,{fontPx,color});
           }
-          
+          // annotation carries the original TeX for accessibility but is not needed for rasterization.
           markup=markup.replace(/<annotation\b[^>]*>[\s\S]*?<\/annotation>/gi,'');
           const host=document.createElement(displayMode?'div':'span');
           host.setAttribute('data-ai-chat-flow-katex','measure');
@@ -23402,7 +23972,7 @@ function createPdfRenderer({ document: documentImpl = globalThis.document, Image
           let marker=null;
           if(!displayMode){marker=document.createElement('span');marker.style.cssText='display:inline-block;width:0;height:0;padding:0;margin:0;border:0;vertical-align:baseline;';host.appendChild(marker);}
           document.body.appendChild(host);
-          
+          // getBoundingClientRect() forces layout; avoid requestAnimationFrame so exports keep working in background tabs.
           const rect=host.getBoundingClientRect();
           const width=Math.max(8,Math.ceil(rect.width+6)),height=Math.max(12,Math.ceil(rect.height+6));
           let baseline=Math.round(height*.78);
@@ -23599,31 +24169,31 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// pdf-binding.js — 「这份 PDF 到底是从哪一版正文渲出来的」（2026-09-19，审计 F11）
+//
+// 她的现场（审计 P40）：她在文件管理器里改了 Markdown（加了内容），再去点「重建 PDF 视图」——
+//   面板说"已经是当前渲染版本"、**一个都没重建**，`03_PDF` 里留着的是**改动之前**那份。
+//   根因：判"新旧"只看**渲染器指纹**（`%AIChatFlow-Renderer:` / `%AIChatFlow-KaTeX:`）——
+//   那只回答了"是谁渲的"，**没有一个字回答"渲的是哪一版内容"**。
+//
+// 还有一半是**内容范围**（审计 P20，P0）：提取时选「仅平台内容」，
+//   而库里那份 PDF 可能是**含人工加工的组合版** —— 老代码只要路径能读就拿走，从不核对范围。
+//
+// 这一版给每份 PDF 记一份"出生证"：
+//   `{ pdf_path, markdown_sha256, markdown_bytes, scope, renderer, katex, rendered_at }`
+//   · `markdown_sha256` = 渲它时那份 Markdown 的**逐字节**哈希（内容版本，最硬的那条）；
+//   · `scope` = 这份 PDF 是「组合版（含人工修改）」还是「平台版」渲的（范围，P0 那条）。
+//   账本在 `90_工程文件/.ai-chat-flow/pdf-bindings.json`。
+//
+// ⚠️ 三条硬规矩：
+//   ① **它只是线索，用之前一律当场核**：`pdf_path` 必须跟账本现在的 `pdf_path` 一样、
+//      文件必须真在盘上、渲染器指纹必须对得上 —— 任何一条不满足就**当没有出生证**（重建，不猜）。
+//   ② **没有出生证不等于"是最新的"**：老库那 280 个 PDF 都没有（它们渲的时候还没这个字段）。
+//      这时候只认一条**能说清的证据**：PDF 的写入时间**晚于** Markdown 最后一次修改
+//      （那份 PDF 只可能出自现在这份正文）→ 认它，但记号里写清 `assumed: 'mtime-order'`，
+//      并且**下一次检查就凭哈希说话**（顺手把出生证补上）。
+//      时间也拿不到（环境不给 stat）→ 不许当"最新"，如实报"版本不明"。
+//   ③ **范围不对一律不复用**：要"平台版"就绝不许拿一份可能含人工加工的 PDF（P20 那条 P0）。
 
 const { META_ROOT } = require('../storage/meta-paths');
 const { sha256Hex } = require('../sync/transaction');
@@ -23636,7 +24206,7 @@ const PDF_SCOPE_PLATFORM = 'platform';
 function normalizePath(value) { return String(value || '').replace(/\\/g, '/'); }
 function decode(text) { return new TextDecoder().decode(text); }
 
-
+// Markdown 的"内容版本"：逐字节哈希（她改了正文，这个数就变）
 async function markdownContentHash(markdown, cryptoImpl = globalThis.crypto) {
   const bytes = typeof markdown === 'string' ? new TextEncoder().encode(markdown) : markdown;
   return sha256Hex(bytes, cryptoImpl);
@@ -23668,7 +24238,7 @@ function normalizeBindings(value) {
   }
   return out;
 }
-
+// 读不到 / 读坏了 → **当没有**（老实地退回"没有出生证"那条路），绝不抛给面板
 async function loadPdfBindings(io) {
   try {
     const raw = await io.read(PDF_BINDINGS_PATH);
@@ -23684,7 +24254,7 @@ async function savePdfBindings(io, value, now = () => new Date().toISOString()) 
   await io.write(PDF_BINDINGS_PATH, new TextEncoder().encode(`${JSON.stringify(normalized, null, 2)}\n`));
   return normalized;
 }
-
+// 记一份出生证（调用方自己决定要不要落盘）
 function withBinding(value, uid, binding) {
   const normalized = normalizeBindings(value);
   const key = String(uid || '');
@@ -23698,12 +24268,12 @@ function statNumber(stat, key) {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-
-
-
-
-
-
+/**
+ * 「出生证本身能不能证明这份 PDF 就是这次要的那一份」——**纯判据，不碰盘**。
+ * 为什么要单独拆出来：证得住的时候**连文件头都不用读**（她库里有 163MB 的 PDF，
+ * 为了看一眼文件头把整份读进来是白烧）。证不住 / 证伪时再去看文件头。
+ * @returns {{ok:boolean, reason:string|null}} reason=null 表示"出生证管不着这件事，得看别的证据"
+ */
 function bindingProof({ wantScope = PDF_SCOPE_COMPOSED, binding = null, indexPdfPath = '', currentMarkdownHash = null } = {}) {
   if (wantScope === PDF_SCOPE_PLATFORM) return { ok: false, reason: 'scope-platform' };
   if (!binding) return { ok: false, reason: null };
@@ -23718,13 +24288,13 @@ function bindingProof({ wantScope = PDF_SCOPE_COMPOSED, binding = null, indexPdf
   return { ok: false, reason: null };
 }
 
-
-
-
-
-
-
-
+/**
+ * 「这一份已有的 PDF 能不能直接用」——**唯一的判据**（纯函数，好测）。
+ * @returns {{reuse:boolean, reason:string, assumed:string|null, binding:object|null}}
+ *   reason 取值：`binding-match` / `assumed-newer` / `scope-platform`（要平台版，不许复用组合版）/
+ *                `scope-mismatch` / `content-changed` / `renderer-changed` / `katex-changed` /
+ *                `no-pdf` / `not-pdf` / `version-unknown`
+ */
 function decidePdfReuse({
   wantScope = PDF_SCOPE_COMPOSED,
   binding = null,
@@ -23740,17 +24310,17 @@ function decidePdfReuse({
   const deny = (reason) => ({ reuse: false, reason, assumed: null, binding: null });
   if (!fingerprint?.exists) return deny('no-pdf');
   if (!fingerprint?.is_pdf) return deny('not-pdf');
-  
+  // ① 要"平台版"：库里那份只可能是组合版（02_Markdown 就是含人工修改的那一份）→ **不许复用**（P20 那条 P0）。
   if (scope === PDF_SCOPE_PLATFORM) return deny('scope-platform');
-  
+  // ② 渲染器版本（老规矩，一个都不能丢）：指纹不符 → 旧 PDF 要重建。
   if (wantRenderer && fingerprint.renderer !== wantRenderer) return deny('renderer-changed');
   if (wantKatex && fingerprint.katex !== wantKatex) return deny('katex-changed');
-  
+  // ③ 出生证：路径 + 范围 + **内容哈希** 三样都对得上才算数。
   const proof = bindingProof({ wantScope: scope, binding, indexPdfPath, currentMarkdownHash });
   if (proof.ok) return { reuse: true, reason: 'binding-match', assumed: null, binding };
   if (proof.reason) return deny(proof.reason);
-  
-  
+  // ④ 没有出生证（老库那 280 个）：只认"PDF 写得比 Markdown 晚"这一条**能说清**的证据。
+  //    时间也拿不到 → 不许当"最新"，如实报"版本不明"。
   const pdfTime = statNumber(pdfStat, 'last_modified');
   const mdTime = statNumber(markdownStat, 'last_modified');
   if (pdfTime && mdTime && pdfTime >= mdTime) {
@@ -23783,17 +24353,17 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
+// pdf-failure-log.js — 「哪个对话的 PDF 视图没做出来、为什么」留一笔可查的记录
+//
+// 为什么要有它（2026-09-16 真机缺陷）：
+//   真机上"保存了正文、没写 PDF"这件事**页面上一个字都没有** ——
+//   原因只存在于浏览器控制台里，而控制台只在开着 DevTools 的时候才有记录。
+//   于是她手上没有证据、我手上也没有，只能靠静态读代码猜（而且猜错了方向）。
+//
+//   这一笔记录的作用：把"没做出来"变成**她库里的一个文件**，我直接读就能知道原因。
+//   格式：一行一条 JSON（jsonl），只留最近 MAX_KEPT 条，不涨成第二个 8MB 的账本。
+//
+// 规矩：**记录失败不许反过来影响正文保存**（调用点自己兜住异常）。
 
 const { META_PDF_FAILURES_PATH } = require('../storage/meta-paths');
 
@@ -23803,7 +24373,7 @@ function utf8(value) { return new TextEncoder().encode(String(value)); }
 function decode(bytes) { return new TextDecoder().decode(bytes); }
 function isNotFound(error) { return error?.name === 'NotFoundError' || error?.code === 'ENOENT'; }
 
-
+// 读最近几笔（新的在后面）。读不到 / 文件坏了都当"没有"，绝不抛。
 async function readPdfFailures({ io, limit = 20 } = {}) {
   if (typeof io?.read !== 'function') return [];
   let text = '';
@@ -23822,7 +24392,7 @@ async function readPdfFailures({ io, limit = 20 } = {}) {
   return rows.slice(-size);
 }
 
-
+// 记一笔。返回 { recorded, reason? } —— 记不上也不抛（正文保存优先）。
 async function recordPdfFailure({
   io,
   conversationUid = null,
@@ -23846,10 +24416,10 @@ async function recordPdfFailure({
   return { recorded: true, row, total: Math.min(kept.length, MAX_KEPT) };
 }
 
-
-
-
-
+// 「这一趟跑完之后多出来哪几笔」（`at` 晚于 `since` 的那些）—— 给保存/同步的**终态汇报**用。
+//   为什么按时间过滤而不是"跑之前的条数"：她库里的记录会被裁到 200 条，
+//   按条数相减在裁剪边界上会算错；按时间比永远对。
+//   `since` 解不出来（没传/格式怪）就退回"最近几笔"，绝不因为参数不对就报"没有失败"。
 async function pdfFailuresSince({ io, since = null } = {}) {
   const rows = await readPdfFailures({ io, limit: MAX_KEPT });
   const sinceMs = Date.parse(String(since || ''));
@@ -23870,20 +24440,20 @@ module.exports = { recordPdfFailure, readPdfFailures, pdfFailuresSince, META_PDF
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// pdf-fingerprint.js — **只看一个 PDF 文件的头部指纹**（2026-10-01 从 `rebuild-pdf-views.js` 留下来的那一半）
+//
+// 为什么还留着它：**提取端**要用它判"库里那份 PDF 能不能直接复用"
+//   （`extraction/extractor.js`：指纹对得上、内容范围也对得上 → 复用；对不上 → 当场渲或如实说）。
+//
+// ⚠️ 2026-10-01（她定的 E17）：**「重建 PDF 视图」那个功能去掉了**，所以这里只剩"读指纹"这一件事。
+//   为什么那个功能该去掉（库外《已冻结的决定_2026-09-22.md》E17 的原话）：
+//     「它只为"把已有对话补齐 PDF 层"而存在，你的库 280 份 PDF 早已是当前版本，**理由已失效**」。
+//   所以一起删掉的还有：`rebuildPdfViews()` 这个函数、附件管理里那颗按钮、控制器的导出面、
+//   以及那份专门测它的测试。**这一层不再有"整库重渲"的入口** ——
+//   新保存的对话本来就会带上 PDF（`0N_PDF` 那一层开着的话），缺了也不会挡住正文与提取。
+//
+// 判据只有一条，跟 2.9.85 一致：看文件头两个指纹行
+//   `%AIChatFlow-Renderer:<版本>` / `%AIChatFlow-KaTeX:<版本>`。
 
 const PDF_FINGERPRINT_RENDERER = '%AIChatFlow-Renderer:';
 const PDF_FINGERPRINT_KATEX = '%AIChatFlow-KaTeX:';
@@ -23895,7 +24465,7 @@ function decodeText(bytes) {
   return new TextDecoder().decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
 }
 
-
+// 看一个 PDF 文件的头部指纹（读不到 → `exists:false`；不是 PDF → `is_pdf:false`；两种都算"不能复用"）
 async function readPdfFingerprint(io, path) {
   try {
     const bytes = await io.read(path);
@@ -23925,37 +24495,37 @@ module.exports = {
 
 'use strict';
 
+// render-pdf-view.js — 「渲一个 PDF 视图」的**唯一**入口（2026-09-16 真机缺陷之后收出来的）
+//
+// 为什么要有它（三条线分家 ②）：
+//   以前"要不要渲 PDF"有几处各自判一次（保存那条路、提取那条路、重建按钮），
+//   而且**保存那处把失败静默吞了** —— 只往浏览器控制台打一句 console.warn 就继续。
+//   2026-09-16 真机结果：完整保存写了 40 多个对话的正文、**一个 PDF 都没写，页面上什么都不说**。
+//   她为此白等了一下午，而原因从头到尾没露过面。
+//
+//   她的规矩是硬的：**失败必须自带位置**。所以这个模块把两件事收成一处：
+//     ① 判"这个环境到底能不能渲"——**只有这里判**，别的调用点不许自己再 if 一遍；
+//     ② 真渲一次，**永远不抛**，把成败和原因如实交出去（谁调谁负责喊出来）。
+//   渲染失败**不阻塞正文**（PDF 是可重建视图，这条没变），但**绝不许静默**。
+//
+// 为什么"不抛"而不是"抛"：
+//   抛出去会让正文那一条跟着失败。她库里有 293 条对话、3608 个附件本体 ——
+//   一个 PDF 视图渲不出来，不该让她的正文保存停摆。所以：**正文照存，但这件事必须被喊出来。**
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 唯一的判据：能不能渲、为什么不能渲
+//
+// ⚠️ 2026-09-18 审计出的头号缺陷就在这一行上：
+//   移植进来的 `createPdfRenderer()` 返回的是**对象**（`{ renderMarkdownToPdfBytes, … }`），
+//   而三个调用点（保存 / 提取 / 重建按钮）都把这个**对象**当成"渲染函数"传进来 →
+//   这里一律判成 `no-renderer` → **3.0 从来没有自己渲出过一页 PDF**：
+//     · 保存：一页都不写，而且一个字都不说；
+//     · 提取：`extractor.js` 那个 `typeof==='function'` 永不成立 → "库里没有就当场渲"是死代码；
+//     · 重建按钮：整库返回 `no-pdf-renderer`，面板还说"这个库的账本读出来是空的"。
+//   所以现在多一个**唯一的转换点** `renderFunctionFromFactory`：谁造渲染器都必须经过它。
+//
+// 另外加一条上限：**保存那条路上不许自动渲太大的文档**。
+//   她库里有 1.3MB 的 Markdown → 878 页 / 163MB 的 PDF；保存时顺手渲那个会把她浏览器拖住。
+//   她**自己点**「重建 PDF 视图」时不受这条限制（`allowLarge`）—— 那是她要的，而且看得到进度。
 const PDF_AUTO_RENDER_MAX_MARKDOWN_BYTES = 1_500_000;
 
 function pdfRenderDecision({ pdfRenderer = null, pdfPath = '', markdownBytes = 0, allowLarge = false } = {}) {
@@ -23967,25 +24537,25 @@ function pdfRenderDecision({ pdfRenderer = null, pdfPath = '', markdownBytes = 0
   return { render: true, reason: 'ok' };
 }
 
-
-
-
-
-
-
+/**
+ * 把"工厂"变成"渲染函数"的**唯一**转换点。
+ * 为什么需要它：移植进来的工厂返回的是对象（见上面那段）；写成一处，就不会有人再传错。
+ * @param {Function} factory 形如 `createPdfRenderer`（返回对象或函数）
+ * @returns {Function|null} `(markdown, {title}) => Promise<Uint8Array>`
+ */
 function renderFunctionFromFactory(factory) {
   if (typeof factory !== 'function') return null;
   let produced = null;
   try { produced = factory(); } catch { return null; }
   if (!produced) return null;
-  if (typeof produced === 'function') return produced;                    
+  if (typeof produced === 'function') return produced;                    // 以后工厂要是直接返回函数，也认
   if (typeof produced.renderMarkdownToPdfBytes === 'function') {
     return (markdown, options = {}) => produced.renderMarkdownToPdfBytes(String(markdown ?? ''), options || {});
   }
   return null;
 }
 
-
+// 渲一次，**永远不抛**。返回 { ok, bytes, error }
 async function renderPdfViewBytes({ pdfRenderer = null, markdown = '', title = '' } = {}) {
   if (typeof pdfRenderer !== 'function') {
     return { ok: false, bytes: null, error: new Error('没有渲染器（这个环境渲不了 PDF）') };
@@ -24005,11 +24575,11 @@ module.exports = { PDF_AUTO_RENDER_MAX_MARKDOWN_BYTES, pdfRenderDecision, render
 },
 "src/pdf/vendor/katex-0.16.27.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
+// katex-0.16.27.js —— **从 2.9.85 原样切出来的 KaTeX 内嵌库**（MIT，0.16.27）
+//
+// 为什么内嵌：PDF 要在**离线**、后台标签页也能渲染公式，不能依赖 CDN。
+// 来源：`90_历史版本与冻结实验/AI_Chat_Flow_v2.9.85_KaTeX候选_行内公式修复_v3视图_空目录误升级修复.user.js` 第 2836 行
+// 生成：`node tools/port-pdf-from-2985.cjs --apply`（**不要手改**，要改就改生成脚本的来源）
 (function (module, exports, require) {
 'use strict';
 module.exports = (()=>{class o0{constructor(e,t,a){this.lexer=void 0,this.start=void 0,this.end=void 0,this.lexer=e,this.start=t,this.end=a}static range(e,t){return t?!e||!e.loc||!t.loc||e.loc.lexer!==t.loc.lexer?null:new o0(e.loc.lexer,e.loc.start,t.loc.end):e&&e.loc}}class u0{constructor(e,t){this.text=void 0,this.loc=void 0,this.noexpand=void 0,this.treatAsRelax=void 0,this.text=e,this.loc=t}range(e,t){return new u0(t,o0.range(this,e))}}class M{constructor(e,t){this.name=void 0,this.position=void 0,this.length=void 0,this.rawMessage=void 0;var a="KaTeX parse error: "+e,i,s,o=t&&t.loc;if(o&&o.start<=o.end){var m=o.lexer.input;i=o.start,s=o.end,i===m.length?a+=" at end of input: ":a+=" at position "+(i+1)+": ";var c=m.slice(i,s).replace(/[^]/g,"$&̲"),p;i>15?p="…"+m.slice(i-15,i):p=m.slice(0,i);var g;s+15<m.length?g=m.slice(s,s+15)+"…":g=m.slice(s),a+=p+c+g}var y=new Error(a);return y.name="ParseError",y.__proto__=M.prototype,y.position=i,i!=null&&s!=null&&(y.length=s-i),y.rawMessage=e,y}}M.prototype.__proto__=Error.prototype;var fa=function(e,t){return e===void 0?t:e},pa=/([A-Z])/g,va=function(e){return e.replace(pa,"-$1").toLowerCase()},ga={"&":"&amp;",">":"&gt;","<":"&lt;",'"':"&quot;","'":"&#x27;"},ba=/[&><"']/g;function ya(r){return String(r).replace(ba,e=>ga[e])}var vr=function r(e){return e.type==="ordgroup"||e.type==="color"?e.body.length===1?r(e.body[0]):e:e.type==="font"?r(e.body):e},wa=function(e){var t=vr(e);return t.type==="mathord"||t.type==="textord"||t.type==="atom"},xa=function(e){if(!e)throw new Error("Expected non-null, but got "+String(e));return e},ka=function(e){var t=/^[\x00-\x20]*([^\\/#?]*?)(:|&#0*58|&#x0*3a|&colon)/i.exec(e);return t?t[2]!==":"||!/^[a-zA-Z][a-zA-Z0-9+\-.]*$/.test(t[1])?null:t[1].toLowerCase():"_relative"},V={deflt:fa,escape:ya,hyphenate:va,getBaseElem:vr,isCharacterBox:wa,protocolFromUrl:ka},ze={displayMode:{type:"boolean",description:"Render math in display mode, which puts the math in display style (so \\int and \\sum are large, for example), and centers the math on the page on its own line.",cli:"-d, --display-mode"},output:{type:{enum:["htmlAndMathml","html","mathml"]},description:"Determines the markup language of the output.",cli:"-F, --format <type>"},leqno:{type:"boolean",description:"Render display math in leqno style (left-justified tags)."},fleqn:{type:"boolean",description:"Render display math flush left."},throwOnError:{type:"boolean",default:!0,cli:"-t, --no-throw-on-error",cliDescription:"Render errors (in the color given by --error-color) instead of throwing a ParseError exception when encountering an error."},errorColor:{type:"string",default:"#cc0000",cli:"-c, --error-color <color>",cliDescription:"A color string given in the format 'rgb' or 'rrggbb' (no #). This option determines the color of errors rendered by the -t option.",cliProcessor:r=>"#"+r},macros:{type:"object",cli:"-m, --macro <def>",cliDescription:"Define custom macro of the form '\\foo:expansion' (use multiple -m arguments for multiple macros).",cliDefault:[],cliProcessor:(r,e)=>(e.push(r),e)},minRuleThickness:{type:"number",description:"Specifies a minimum thickness, in ems, for fraction lines, `\\sqrt` top lines, `{array}` vertical lines, `\\hline`, `\\hdashline`, `\\underline`, `\\overline`, and the borders of `\\fbox`, `\\boxed`, and `\\fcolorbox`.",processor:r=>Math.max(0,r),cli:"--min-rule-thickness <size>",cliProcessor:parseFloat},colorIsTextColor:{type:"boolean",description:"Makes \\color behave like LaTeX's 2-argument \\textcolor, instead of LaTeX's one-argument \\color mode change.",cli:"-b, --color-is-text-color"},strict:{type:[{enum:["warn","ignore","error"]},"boolean","function"],description:"Turn on strict / LaTeX faithfulness mode, which throws an error if the input uses features that are not supported by LaTeX.",cli:"-S, --strict",cliDefault:!1},trust:{type:["boolean","function"],description:"Trust the input, enabling all HTML features such as \\url.",cli:"-T, --trust"},maxSize:{type:"number",default:1/0,description:"If non-zero, all user-specified sizes, e.g. in \\rule{500em}{500em}, will be capped to maxSize ems. Otherwise, elements and spaces can be arbitrarily large",processor:r=>Math.max(0,r),cli:"-s, --max-size <n>",cliProcessor:parseInt},maxExpand:{type:"number",default:1e3,description:"Limit the number of macro expansions to the specified number, to prevent e.g. infinite macro loops. If set to Infinity, the macro expander will try to fully expand as in LaTeX.",processor:r=>Math.max(0,r),cli:"-e, --max-expand <n>",cliProcessor:r=>r==="Infinity"?1/0:parseInt(r)},globalGroup:{type:"boolean",cli:!1}};function Sa(r){if(r.default)return r.default;var e=r.type,t=Array.isArray(e)?e[0]:e;if(typeof t!="string")return t.enum[0];switch(t){case"boolean":return!1;case"string":return"";case"number":return 0;case"object":return{}}}class dt{constructor(e){this.displayMode=void 0,this.output=void 0,this.leqno=void 0,this.fleqn=void 0,this.throwOnError=void 0,this.errorColor=void 0,this.macros=void 0,this.minRuleThickness=void 0,this.colorIsTextColor=void 0,this.strict=void 0,this.trust=void 0,this.maxSize=void 0,this.maxExpand=void 0,this.globalGroup=void 0,e=e||{};for(var t in ze)if(ze.hasOwnProperty(t)){var a=ze[t];this[t]=e[t]!==void 0?a.processor?a.processor(e[t]):e[t]:Sa(a)}}reportNonstrict(e,t,a){var i=this.strict;if(typeof i=="function"&&(i=i(e,t,a)),!(!i||i==="ignore")){if(i===!0||i==="error")throw new M("LaTeX-incompatible input and strict mode is set to 'error': "+(t+" ["+e+"]"),a);i==="warn"?typeof console<"u"&&console.warn("LaTeX-incompatible input and strict mode is set to 'warn': "+(t+" ["+e+"]")):typeof console<"u"&&console.warn("LaTeX-incompatible input and strict mode is set to "+("unrecognized '"+i+"': "+t+" ["+e+"]"))}}useStrictBehavior(e,t,a){var i=this.strict;if(typeof i=="function")try{i=i(e,t,a)}catch{i="error"}return!i||i==="ignore"?!1:i===!0||i==="error"?!0:i==="warn"?(typeof console<"u"&&console.warn("LaTeX-incompatible input and strict mode is set to 'warn': "+(t+" ["+e+"]")),!1):(typeof console<"u"&&console.warn("LaTeX-incompatible input and strict mode is set to "+("unrecognized '"+i+"': "+t+" ["+e+"]")),!1)}isTrusted(e){if(e.url&&!e.protocol){var t=V.protocolFromUrl(e.url);if(t==null)return!1;e.protocol=t}var a=typeof this.trust=="function"?this.trust(e):this.trust;return!!a}}class H0{constructor(e,t,a){this.id=void 0,this.size=void 0,this.cramped=void 0,this.id=e,this.size=t,this.cramped=a}sup(){return y0[Ma[this.id]]}sub(){return y0[za[this.id]]}fracNum(){return y0[Ta[this.id]]}fracDen(){return y0[Aa[this.id]]}cramp(){return y0[Ba[this.id]]}text(){return y0[Na[this.id]]}isTight(){return this.size>=2}}var ft=0,Ae=1,ee=2,B0=3,le=4,f0=5,te=6,i0=7,y0=[new H0(ft,0,!1),new H0(Ae,0,!0),new H0(ee,1,!1),new H0(B0,1,!0),new H0(le,2,!1),new H0(f0,2,!0),new H0(te,3,!1),new H0(i0,3,!0)],Ma=[le,f0,le,f0,te,i0,te,i0],za=[f0,f0,f0,f0,i0,i0,i0,i0],Ta=[ee,B0,le,f0,te,i0,te,i0],Aa=[B0,B0,f0,f0,i0,i0,i0,i0],Ba=[Ae,Ae,B0,B0,f0,f0,i0,i0],Na=[ft,Ae,ee,B0,ee,B0,ee,B0],I={DISPLAY:y0[ft],TEXT:y0[ee],SCRIPT:y0[le],SCRIPTSCRIPT:y0[te]},it=[{name:"latin",blocks:[[256,591],[768,879]]},{name:"cyrillic",blocks:[[1024,1279]]},{name:"armenian",blocks:[[1328,1423]]},{name:"brahmic",blocks:[[2304,4255]]},{name:"georgian",blocks:[[4256,4351]]},{name:"cjk",blocks:[[12288,12543],[19968,40879],[65280,65376]]},{name:"hangul",blocks:[[44032,55215]]}];function Ca(r){for(var e=0;e<it.length;e++)for(var t=it[e],a=0;a<t.blocks.length;a++){var i=t.blocks[a];if(r>=i[0]&&r<=i[1])return t.name}return null}var Te=[];it.forEach(r=>r.blocks.forEach(e=>Te.push(...e)));function gr(r){for(var e=0;e<Te.length;e+=2)if(r>=Te[e]&&r<=Te[e+1])return!0;return!1}var _0=80,qa=function(e,t){return"M95,"+(622+e+t)+`
@@ -24339,9 +24909,9 @@ function createQuickCandidateSource({
   let currentEpoch = 0;
   let lastRefreshStartedAtByScope = new Map();
   let projectCache = null;
-  
-  
-  
+  // 自动刷新只列最近这几页；她手动点「刷新对话列表」才拉全部。
+  // 为什么（用户 2026-09-15 原话）："库体量太大，每次都完整拉下来太耗时间"。
+  // 这份清单只用来给她勾选，本来就允许是局部的（partial），不会拿来判断"某条被删了"。
   const AUTO_REFRESH_MAX_PAGES = 1;
 
   const initialCache = emptyScopeCache();
@@ -24406,13 +24976,13 @@ function createQuickCandidateSource({
         nextActive = (projectInventory?.items || []).filter((item)=>item?.source_state !== 'archived').map((item)=>({ ...item, project_id:item.project_id || projectId, source_state:'active' }));
         nextArchived = (projectInventory?.items || []).filter((item)=>item?.source_state === 'archived').map((item)=>({ ...item, project_id:item.project_id || projectId, source_state:'archived' }));
       } else if (typeof adapter.fetchInventory === 'function') {
-        
-        
+        // maxPages：**只列最近几页**（用户 2026-09-15："库体量太大，每次都完整拉下来太耗时间"）。
+        // 这只是"给她一份能勾选的清单"，标成 partial，谁都不许据此判断"某条被删了"。
         const active = await adapter.fetchInventory(context, { archived:false, mode:'fast', maxPages });
         nextActive = (active?.items || []).map((item) => ({ ...item, source_state:item.source_state || 'active' }));
         truncated = Boolean(active?.truncated);
         remember(nextActive);
-        
+        // Active rows may be shown immediately, but only if this request still owns the current scope.
         publishIfCurrent(epoch, scopeKey, { items:cloneItems(mergeByIdentity(nextActive, prior.archived)), refreshing:true, stale:false, error:null, reason, scope:scope || 'all' });
         try {
           const archived = await adapter.fetchInventory(context, { archived:true, mode:'fast', maxPages });
@@ -24457,9 +25027,9 @@ function createQuickCandidateSource({
     currentEpoch += 1;
     const epoch=currentEpoch;
     lastRefreshStartedAtByScope.set(scopeKey,at);
-    
+    // Immediately switch visible state to the requested scope's own cache; never reuse another scope's rows.
     publish({ ...cachedSnapshotFor(scope,{refreshing:true,reason}), error:null });
-    
+    // 自动刷新（打开面板/回到页面）只列最近几页；她**手动**点刷新才拉全部。
     const pageLimit = maxPages === undefined ? (reason === 'manual' ? null : AUTO_REFRESH_MAX_PAGES) : maxPages;
     const promise=performRefresh({ reason, scope, scopeKey, epoch, maxPages:pageLimit }).finally(()=>{
       if(inFlightByScope.get(scopeKey)===promise)inFlightByScope.delete(scopeKey);
@@ -24586,12 +25156,12 @@ function planQuickSelection(rows=[], selectedRefs=[], {includeAttachments=false,
   for(const requested of uniqueSorted(selectedRefs)){
     const row=byRef.get(requested);
     if(!row){
-      
-      
-      
+      // 「我就要这几条」：她直接粘了链接/ID，而清单里没有这一条。
+      // 清单里没有 ≠ 不能抓 —— 只要它长得像个原生 id，就当"要去网上按 id 抓这条"。
+      // 只有在调用方明确要求 assumeNativeForUnknown 时才这么做（避免把打错的字静默当成 id 去请求）。
       if(assumeNativeForUnknown && looksLikeNativeId(requested)){
         body.push(requested); remoteOnlyCount++;
-        
+        // 她勾了"连附件一起"时，粘进来的这几条也要连附件（第一版漏了这条，测试 MANUAL-007 抓出来的）
         if(includeAttachments)attachment.push(requested);
         continue;
       }
@@ -24634,23 +25204,23 @@ module.exports={QUICK_STATE,classifyQuickRow,decorateQuickRow,decorateQuickRows,
 
 'use strict';
 
+// manual-selection.js — 「我就要这几条」：把她粘进来的链接/ID 变成一次**不用列全表**的导出
+//
+// 用户 2026-09-15 的原话：
+//   「我们现在这个库的体量太大了，如果每次都把这个库完整地拉下来的话，它就会非常的耗时间」
+//   「我想要可以选择几条导出……选几条比较有代表性的……我就不用等整个库全部都更新」
+//
+// 为什么单独一个模块：这是**唯一**允许"不先列清单、直接按 id 抓"的入口，
+// 它的安全性靠三件事撑着，所以必须能被单独测：
+//   ① **局部清单**：交给同步引擎的清单必须是 `completeness:'partial'` + `scope:'selection'`。
+//      同步引擎只在"complete 且 scope=library"时才敢判定"这条对话在远端已经没了"
+//      （src/sync/normal-sync.js 的 source_absent_preserved 那一段）。
+//      局部清单永远不会让**别的**对话被误判成"被删了"——这是这里最要紧的一条。
+//   ② **只认长得像 id 的输入**：打错一个字不许被静默当成 id 去抓（那会得到一堆 404）。
+//   ③ 每条都是显式 id → 抓取按 id 直接进行，**0 次清单请求**（只有 N 次正文请求）。
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// 原生会话 id 长什么样：ChatGPT 是 UUID（36 位，带连字符）；deepseek 是十六进制串。
+// 判据故意保守（宁可让她多贴一次，也不要把一句中文/一个错字当成 id 去请求）。
 const NATIVE_ID_MAX = 100;
 const NATIVE_ID_MIN = 8;
 
@@ -24658,17 +25228,17 @@ function looksLikeNativeId(value) {
   const text = String(value || '').trim();
   if (text.length < NATIVE_ID_MIN || text.length > NATIVE_ID_MAX) return false;
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(text)) return false;
-  
+  // 我们自己内部的 uid 形如 conv_<uuid>：那是**本地身份**，不是原生 id（认错了会去平台白抓一趟）
   if (/^conv[_-]/i.test(text)) return false;
-  
+  // 本地/来源前缀同样不是原生 id
   if (/^(source|local|sha256)[:_]/i.test(text)) return false;
-  
+  // 至少得含数字，或者足够长（避免把 "abcdefgh" 这种词当成 id）
   return /[0-9]/.test(text) || text.length >= 16;
 }
 
-
-
-
+// 搜索框里贴了**一整条链接**或一个 ID、而清单里又没有这一条时，
+// 就在同一个列表里补一行"按 ID 直接抓这条"（复用同一个搜索框，不另开粘 ID 的框）。
+// 这样"找得到就点它，找不到就按 ID 抓"是同一个动作，不会各自为政。
 function directPickRowForQuery({ query = '', rows = [], conversationIdFromInput = null } = {}) {
   const text = String(query || '').trim();
   if (!text) return null;
@@ -24695,9 +25265,9 @@ module.exports = {
   selectionIdsFromPickerRows,
 };
 
-
-
-
+// 手动指定的这条，在选择器里长什么样。
+// catalog_ref 直接用**原生 id**：这样它和"清单里本来就有的那条"用的是同一个身份，
+// 而且万一清单里没有它，下游（planQuickSelection）也能凭"这看着就是个 id"把它当成要抓的对话。
 function manualRowForNativeId(nativeId, { title = '', sourceState = 'active' } = {}) {
   const id = String(nativeId || '').trim();
   if (!looksLikeNativeId(id)) throw new Error(`不像一个对话 ID：${nativeId}`);
@@ -24710,16 +25280,16 @@ function manualRowForNativeId(nativeId, { title = '', sourceState = 'active' } =
     local: false,
     source_state: sourceState,
     manual: true,
-    
+    // 清单里没有它 → 对界面上那些"这条是本地已有还是要去网上拿"的判断来说，它就是"要去网上拿"
     quick_state: 'remote-only',
     quick_freshness: 'remote-only',
     quick_requires_network: true,
   };
 }
 
-
-
-
+// ⚠️ 这个函数是整件事的安全阀：交出去的清单**必须**是局部的。
+// 一旦有人把它改成 complete/library，同步引擎就会把"清单里没有的对话"当成"远端已经删了"，
+// 进而可能给她 279 条对话打上删除标记——那是灾难级的。
 function buildSelectionInventory({ items = [], sourceScope = null, observationKind = 'user-specified-selection' } = {}) {
   return {
     items: (items || []).map((item) => ({
@@ -24737,13 +25307,13 @@ function buildSelectionInventory({ items = [], sourceScope = null, observationKi
   };
 }
 
-
-
-
-
-
-
-
+// 从"她在列表里勾中的那几行"取出保存那一段认的标识。
+// ⚠️ 为什么不能用 catalog_ref：那可能是 `source:<key>` 这种**界面用的**身份
+//（catalogRowsFromRemote 给远端行的 ref 就是这种），保存/附件那一段认不出来，会当成"认不出的对话"直接报错。
+// 保存那一段认两个东西：
+//   · 本地 uid（conversation_uid）——附件那一段只认它；
+//   · 原生 id（conversation_id）——还没落过地的新对话用它去平台抓。
+// 两个都没有的行要如实交出来（让界面说"这几条没标识，先刷新列表"），不许静默跳过。
 function selectionIdsFromPickerRows(rows = []) {
   const ids = [];
   const missing = [];
@@ -24836,10 +25406,10 @@ const { sha256Hex } = require('../sync/transaction');
 const { reconcileHistoricalFacts } = require('./reconciliation');
 const { legacyArchiveToStandardConversation } = require('../migration/v2-legacy');
 
-
-
-
-
+// 历史事件是**可选诊断**：认不出老格式，顶多"这次没有历史可记"。
+// 绝不许把保存 / 附件补齐整条链打断——真机 2026-09-13：附件补齐两次失败，
+// 日志里的 error 就是这里抛出去的 StandardConversationValidationError
+// （用户本地的对话是 2.9.85 格式，不是 3.0 的标准格式）。
 function reconcileQuietly(fresh, historical) {
   try { return reconcileHistoricalFacts({ fresh, historical }); }
   catch (error) {
@@ -24937,7 +25507,7 @@ async function normalizeHistoryState(value, {
     };
   }
 
-  
+  // v2.9.3 migration wrote a single rescue object directly at the history path.
   const facts = factsFromLegacyHistory(value);
   const eventCore = {
     retained_reason: value.retained_reason || 'legacy_migration_rescue',
@@ -24980,8 +25550,8 @@ async function buildHistoryEvent({
 } = {}) {
   if (!previousPlatform || !freshPlatform || !previousRaw || !freshRaw) return null;
   if (previousRaw.capture?.completeness !== 'complete' || freshRaw.capture?.completeness !== 'complete') return null;
-  
-  
+  // 先用原样对照；老格式校验不过时，**先规范化成标准对话再对照一次**，
+  // 还是不成就当"这次没有历史可记"，绝不抛出（抛出会打断保存/附件补齐）。
   let reconciliation = reconcileQuietly(freshPlatform, previousPlatform);
   if (!reconciliation) {
     const converted = historicalAsStandard(previousPlatform);
@@ -25155,9 +25725,9 @@ function withHistoryReason(value, reason) {
   return { ...structuredClone(value), history_reason: reason };
 }
 
-
-
-
+// 老格式（2.9.85）能转成标准对话就转，转不动才报错——不让格式把整条链掐断。
+// （同样的手法已用在 恢复 / 历史事件 / 附件引擎 / 发布 四处；这里从"调用方各自处理"
+//  改成"本函数自己兜住"，免得又冒出一个没兜住的调用方。）
 function standardOrConverted(value) {
   try { assertStandardConversation(value); return value; }
   catch (error) {
@@ -25257,13 +25827,13 @@ function escapeYaml(value) {
   return String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
 }
 
-
+// HTML 注释里的值：绝不许让内容**提前把注释关掉**（`--` / `>` 都能），也不许掺换行。
 function escapeComment(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/--+/g, '-').replace(/[<>]/g, '');
 }
-
-
-
+// 写进注释的 id 必须**原样等于账本里那个 id**（识别端拿它去对账）。
+//   所以只有"干净 id"才写；带空格/尖括号/双横杠这种嵌不进去的 → **宁可不写**，
+//   也绝不写一个转义过的、对不回来的 id（那等于给下游一个假身份）。
 function commentSafeId(value) {
   const id = String(value ?? '');
   return /^[A-Za-z0-9_.:\-]{1,200}$/.test(id) ? id : '';
@@ -25337,16 +25907,16 @@ function defaultTimeline(conversation) {
 
 function renderStandardMarkdown(conversation, options = {}) {
   const { includeHuman = true } = options;
-  
+  // Public Markdown is a human-readable chat projection. Machine markers never render here.
   const includeMachineMarkers = false;
   assertStandardConversation(conversation);
-  
-  
-  
-  
-  
-  
-  
+  // ── 一行"身份注释"（2026-09-19 修审计 F01）────────────────────────────────────────
+  //   为什么必须有：磁盘上的检查靠 Markdown **自报是谁**来认它（`local-audit` 的
+  //   `parseMarkdownConversationId`）。而这里的机器标记块被写死 `includeMachineMarkers=false`，
+  //   于是**库里生成的 Markdown 一个身份字段都没有** —— 她在文件管理器里**只改个文件名**，
+  //   旧路径找不到、新路径又认不出 → 判成"这条对话被删了" → 整条对话被移进 `12_已删除`。
+  //   形状：**HTML 注释**（渲染出来看不见，`# 标题` 照旧是第一行可见内容；同一个文件里本来就在用
+  //   `<!-- ai-chat-flow:xxx -->` 这种注释）。放在标题**下面**一行，不抢第一行。
   const identity = commentSafeId(conversation.conversation_id)
     ? `<!-- ai-chat-flow:conversation id="${commentSafeId(conversation.conversation_id)}" platform="${escapeComment(conversation.platform || '')}" -->`
     : '';
@@ -25538,9 +26108,9 @@ const {
   persistResolvedFolderBaseline,
 } = require('../management/actions');
 const { archiveLocal:markArchived, restoreLocal:markRestored, archiveTarget, restoreTarget } = require('../management/lifecycle');
-/* [REV-2026-10-08] `repair`（账本与盘上不符）改成 auto 后，要把审计给的"盘上表示"换算成**落点文件夹**。
-   映射只用唯一一份（`local-audit` 的 `logicalFolder`），但**延迟到函数调用时再 require**：
-   本模块与 `local-audit` 之间有循环依赖，顶层 require 会拿到半初始化的 exports。 */
+// [REV-2026-10-08] `repair`（账本与盘上不符）改成 auto 后，要把审计给的"盘上表示"换算成**落点文件夹**。
+//   映射只用唯一一份（`local-audit` 的 `logicalFolder`），但**延迟到函数调用时再 require**：
+//   本模块与 `local-audit` 之间有循环依赖，顶层 require 会拿到半初始化的 exports。
 function logicalFolderOfRepresentation(path, kind) {
   return require('../management/local-audit').logicalFolder(path, kind);
 }
@@ -25662,11 +26232,11 @@ function changeKey(change) {
   if (ref) return `conversation:${ref}:${change.major?.type || change.type || 'change'}`;
   return `folder:${change?.folder || ''}:${change?.type || 'change'}`;
 }
-/* [REMOVED-2026-10-08] 依据：用户 2026-10-08 锁定「待处理只允许 3 种出现」——
-   原来的 `pendingKind()`（把待处理分成 title-candidate / conversation / **folder** 三种路由）
-   唯一调用方就是 `resolvePending` 里那段"目录型待处理"分支；那段已随
-   `new-folder` / `decide-empty-folder` 一起改成 auto 而删除，所以这个函数**没有调用方了**，
-   整条删掉（留着只会让下一程以为"目录型待处理"还在）。 */
+// [REMOVED-2026-10-08] 依据：用户 2026-10-08 锁定「待处理只允许 3 种出现」——
+//   原来的 `pendingKind()`（把待处理分成 title-candidate / conversation / **folder** 三种路由）
+//   唯一调用方就是 `resolvePending` 里那段"目录型待处理"分支；那段已随
+//   `new-folder` / `decide-empty-folder` 一起改成 auto 而删除，所以这个函数**没有调用方了**，
+//   整条删掉（留着只会让下一程以为"目录型待处理"还在）。
 
 
 
@@ -25678,36 +26248,24 @@ function changeKey(change) {
 
 function auditChangeRequiresUserDecision(change) {
   if (!change) return false;
-  /* [REV-2026-10-08] **用户 2026-10-08 锁定的最终口径：待处理只允许 3 种出现**
-     （`conflict/split-vector` = ① 落点矛盾；`title-candidate` = ②③ 网页新命名），
-     其余一律 auto（插件自己修 / 自己记账），**界面上一律不许出现**。所以这条判据只认一种：
-       · ① 落点矛盾 = `conflict` + `split-vector`（各层落在不同文件夹 → 选一个分类文件夹，所有层一起归过去）。
-     已经从这条判据里撤掉的（全部转 auto，见 `local-audit` 的 `auto_settle` / `auto_notes`）：
-       · `new-folder`（新建目录 = 新增向量）
-       · `uncertain`（定位不确定**不存在**：没项目 → 去自命名；没分类 → 直接进「未归类」）
-       · `repair`（账本与盘上不符：自动按盘上事实修 + 记账 —— 用户原话"我根本看不懂，没法拍板"）
-       · `decide-empty-folder`（空夹：自动在其它所有层（含附件层）建同名文件夹，有内容不动）
-       · `library-upgrade`（用户 2026-10-08 列进"其余旧类型 → where:auto"）
-       · 附件侧那两类（`attachment-duplicate` / `attachment-ref-unreadable`）**不存在**。 */
+  // [REV-2026-10-08] **用户 2026-10-08 锁定的最终口径：待处理只允许 3 种出现**
+  //   （`conflict/split-vector` = ① 落点矛盾；`title-candidate` = ②③ 网页新命名），
+  //   其余一律 auto（插件自己修 / 自己记账），**界面上一律不许出现**。所以这条判据只认一种：
+  //     · ① 落点矛盾 = `conflict` + `split-vector`（各层落在不同文件夹 → 选一个分类文件夹，所有层一起归过去）。
+  //   已经从这条判据里撤掉的（全部转 auto，见 `local-audit` 的 `auto_settle` / `auto_notes`）：
+  //     · `new-folder`（新建目录 = 新增向量）
+  //     · `uncertain`（定位不确定**不存在**：没项目 → 去自命名；没分类 → 直接进「未归类」）
+  //     · `repair`（账本与盘上不符：自动按盘上事实修 + 记账 —— 用户原话"我根本看不懂，没法拍板"）
+  //     · `decide-empty-folder`（空夹：自动在其它所有层（含附件层）建同名文件夹，有内容不动）
+  //     · `library-upgrade`（用户 2026-10-08 列进"其余旧类型 → where:auto"）
+  //     · 附件侧那两类（`attachment-duplicate` / `attachment-ref-unreadable`）**不存在**。
   return change.major?.type === 'conflict' && change.major?.subtype === 'split-vector';
 }
 function autoSettleChangeDecision(change) {
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
   if (!change) return 'skip';
-  /* [REV-2026-10-08] `auto_settle` 是**审计侧**对"这一笔怎么自动收"的直接结论，比按 type 猜更准：
-       · `'ledger-only'` → `apply-ledger-only`：只记账，**盘上文件一个字不动**（`uncertain` 用它）；
-       · `'apply'`        → 走下面那条 apply 链（`repair` 用它：按盘上事实归位 + 记账）。 */
+  // [REV-2026-10-08] `auto_settle` 是**审计侧**对"这一笔怎么自动收"的直接结论，比按 type 猜更准：
+  //   · `'ledger-only'` → `apply-ledger-only`：只记账，**盘上文件一个字不动**（`uncertain` 用它）；
+  //   · `'apply'`        → 走下面那条 apply 链（`repair` 用它：按盘上事实归位 + 记账）。
   if (change.auto_settle === 'ledger-only' || change.major?.auto_settle === 'ledger-only') return 'apply-ledger-only';
   if (change.auto_settle === 'apply' || change.major?.auto_settle === 'apply') return 'apply';
   if (change.major?.type === 'delete') return 'apply-delete';
@@ -25720,8 +26278,8 @@ function autoSettleChangeDecision(change) {
 }
 function conversationNeedsSaveDeferral(change) {
   if (!(change?.conversation_uid||change?.conversation_id)) return false;
-  /* [REV-2026-10-08] 只有**真的在等用户拍板**的那一种（`conflict/split-vector`）才顺延；
-     其余（uncertain / repair / new-folder / 空夹 / 附件侧）都自动收掉了，不再顺延保存。 */
+  // [REV-2026-10-08] 只有**真的在等用户拍板**的那一种（`conflict/split-vector`）才顺延；
+  //   其余（uncertain / repair / new-folder / 空夹 / 附件侧）都自动收掉了，不再顺延保存。
   return auditChangeRequiresUserDecision(change);
 }
 function ruleSaveFeedback(reclassified = [], { verb = '保存' } = {}) {
@@ -26776,6 +27334,7 @@ function createAppController({
      下一步要么整条删、要么明确重新接线 —— 不要以为它们还在工作。 */
 
   /* [REV-2026-10-09 补回] `classificationResolverForIo` 定义**丢失**事故（用户报的「导不出来」根因）。
+     本文件与 `src/` **同步补**，两处正文逐字一致（双通道硬约束）。
      实测（60_工程文档/13_交接_2026-10-08/考古报告_导出链断点与并行逻辑.md）：
        3.0.260 / 3.0.262 / 3.0.273 / 3.0.274 四棵源码树**都有**这个定义（各 1 处，正文逐字相同）；
        到 3.1.42 的 `src` 与 `src-full` **双双变成 0 处**，而 4 个调用点一个没少 →
@@ -26826,9 +27385,9 @@ function createAppController({
       const ref=change.conversation_uid||change.conversation_id;
       const settleDecision=autoSettleChangeDecision(change);
       if(settleDecision==='skip') continue;
-      /* [REV-2026-10-08] 「只记账」这一路（`uncertain` / 定位不确定）：用户 2026-10-08 锁定这一格
-         **不进待处理**，但也**不许动盘上文件**（说不清就是说不清）—— 所以只把它记进本轮 settle 账，
-         盘上文件与索引**一个字都不改**。它下次检查还会按事实重算，不会丢。 */
+      // [REV-2026-10-08] 「只记账」这一路（`uncertain` / 定位不确定）：用户 2026-10-08 锁定这一格
+      //   **不进待处理**，但也**不许动盘上文件**（说不清就是说不清）—— 所以只把它记进本轮 settle 账，
+      //   盘上文件与索引**一个字都不改**。它下次检查还会按事实重算，不会丢。
       if(settleDecision==='apply-ledger-only') {
         actions.push({key:changeKey(change),action:'auto-ledger-only',reason:change?.major?.reason||change?.reason||'定位不确定：自动记账，不动盘上文件'});
         continue;
@@ -26891,8 +27450,9 @@ function createAppController({
         actions.push({key:changeKey(change),action:'accept-local-rename'});
       }
       if(change.major?.type==='move') { await applyMove({io,conversationId:ref,change,now}); actions.push({key:changeKey(change),action:'accept-move'}); continue; }
-      /* [REV-2026-10-08] `repair`（账本与盘上不符，`auto_settle:'apply'`）：**自动按盘上事实归位 + 记账**。
-         目标落点从审计给的 representations 里取（哪一层先给出唯一落点就用它）——不再问她，也不猜。 */
+      // [REV-2026-10-08] `repair`（账本与盘上不符，`auto_settle:'apply'`）：**自动按盘上事实归位 + 记账**。
+      //   目标落点从审计给的 representations 里取（哪一层先给出唯一落点就用它）——不再问她，也不猜。
+      //   映射只用唯一一份（`local-audit` 的 `logicalFolder`），**延迟 require**（两模块循环依赖）。
       if(change.major?.type==='repair') {
         const targetFolder=(change.major?.representations||[]).map((rep)=>rep?.to_folder||logicalFolderOfRepresentation(rep?.to,rep?.kind)).filter(Boolean)[0]||'';
         if(!targetFolder){ actions.push({key:changeKey(change),action:'auto-ledger-only',reason:'账本与盘上不符，但盘上没有唯一落点可归位；只记账，不动文件'}); continue; }
@@ -26942,7 +27502,21 @@ function createAppController({
     return {actions,changed:actions.length>0,attention};
   }
 
-  function pendingFromAudit(audit) {
+  /* ═══════════════════════════════════════════════════════
+   ⚠️ 2026-10-07（用户亲定，用户原话）：
+   「只要是出现这种东西的、只要是有这种界面出来的、只要是要进待处理
+     或者说忽略的，它全部都是要经过这个玩意儿给登记的」
+   ─────────────────────────────────────────
+   【硬规矩】任何要出现在界面上的、要进「待处理」或「忽略」的东西，**必须先登记**，
+         并且 **必须过合同回归**（`closure-contracts/`：
+         pending-admission / pending-decision-buttons / pending-folder-picker /
+         ignore-scope / duplicate-shelf …）。
+         **没有登记的，一律不许出现在界面上。**
+   判据：「检查变化」负责发现事实；「待处理」**只接收必须由用户做选择的歧义**。
+         能自动处理的（如取回区重复副本、项目文件夹不算新目录）→ **自己收掉，不进待处理**。
+   另：每个判定都得**先读名牌**（`library-structure.axis`）——两条轴各走一条，不许混用。
+   ══════════════════════════════════════════════════════ */
+function pendingFromAudit(audit) {
     const out=[];
     /* ⚠️ 2026-10-07（用户亲定）：**没登记的类型一律不准出现在界面**。
        登记表：`src/management/pending-catalog.js`；契约：`tests/contract-pending-registration.test.cjs`。
@@ -26988,15 +27562,6 @@ function createAppController({
     return out;
   }
 
-  
-  
-  
-  
-  
-  
-  
-  
-  
   function titleScanTitlesFromIndex(index){
     const out=[],seen=new Set();
     for(const entry of Object.values(index?.conversations||{})){
@@ -27110,15 +27675,6 @@ function createAppController({
 
 
 
-    
-    
-    
-    
-    
-    
-    
-    
-    
     let titleScanNote='';
     let titleScanRecorded=false;
     if(mode==='deep'){
@@ -27333,18 +27889,6 @@ function createAppController({
       const beforeAttachmentSummary=attachmentSummaryFromIndex(index,{attachmentRegistry});
       const beforeClosure=conversationAttachmentClosure(index,attachmentRegistry);
       const plan=attachmentRepairPlan(index,attachmentRegistry);
-      
-      
-      
-      
-      
-      
-      
-      
-      
-      
-      
-      
       const repairClosure=conversationAttachmentClosure(index,attachmentRegistry);
       const autoRecoverableCount=Number((plan.retry_asset_ids||[]).length)+Number((plan.source_refresh_asset_ids||[]).length);
       const abandonableIds=[...(plan.unavailable_ids||[])].map(String);
@@ -27354,7 +27898,6 @@ function createAppController({
         const response={status:'noop',plan,before_attachment_summary:beforeAttachmentSummary,repair_delta:{before_saved_assets:Number(beforeAttachmentSummary.saved||0),newly_saved_assets:[],after_saved_assets:Number(attachment_summary.saved||0),executed_asset_ids:[]},repair_outcome_breakdown,abandonable_asset_ids:abandonableIds,abandonable_count:abandonableIds.length,result:{ok:true,skipped:true,reason:'nothing-auto-recoverable'},attachment_summary,attachment_outcome:deriveAttachmentRepairOutcome({runResult:{ok:true},refreshedSummary:attachment_summary})};
         return finish(response);
       }
-
       const repairScope=selectAttachmentRepairUids({plan,registry:attachmentRegistry,selection});
       const selectedConversationIds=new Set(repairScope.selected_conversation_ids);
       const selectedAttachmentIds=new Set(repairScope.selected_attachment_ids);
@@ -27815,10 +28358,10 @@ function createAppController({
     if(item.type==='title-candidate') {
       const field=String(item.field||'').trim(); const connector=String(item.connector ?? '');
       if(!field) throw new Error('这条网页标题候选没有命名标记，处理不了');
-      /* ②③ 两种状态共用主按钮决策串 `pair-local`：
-           · 给了**本地文件夹名** → 配对并登记（`source:'pairing'`，带 `pairing_guard`）；
-           · 没给（③ 本地没夹，主按钮不灰）→ 直接登记成自命名规则（`source:'remote-title'`），
-             文件夹以后自建、建好自动归位。 */
+      // ②③ 两种状态共用主按钮决策串 `pair-local`：
+      //   · 给了**本地文件夹名** → 配对并登记（`source:'pairing'`，带 `pairing_guard`）；
+      //   · 没给（③ 本地没夹，主按钮不灰）→ 直接登记成自命名规则（`source:'remote-title'`），
+      //     文件夹以后自建、建好自动归位。
       if(decision==='pair-local') {
         const folder=normalizedFolder(payload.folder);
         if(folder)return {status:'open-rule',seed:{field,connector,folder,seedFolder:folder,seedTitleFormat:{field,connector},source:'pairing',pairing_guard:true,note:`网页命名 ${field}${connector===' '?'[普通空格]':connector||'[无连接符]'} → 本地目录 ${folder}`}};
@@ -29619,29 +30162,29 @@ module.exports={attachmentSummaryFromIndex};
 
 'use strict';
 
+// auto-check.js — 「打开／回到资料库时，自动看一眼本地有没有变化」（2026-09-19 修审计 F23，P1）
+//
+// 审计的话：「**"本地变化默认自动发现"的新要求，当前只实现了部分专项自动任务**」——
+//   面板打开会刷新快照、按回执补货、做一次性本地修整，但这些**都不是**覆盖
+//   "对话位置 / 附件本体 / 人工内容 / 目录变化"的自动检查；`checkChanges` 主要靠手动点。
+//   所以不能把"刷新界面"说成"完整的本地自动同步"。
+//
+// 验收（审计原话）：打开／回到资料库有**轻量、可取消、不阻塞选取**的检查；重扫描有独立触发；
+//   写任务期间互相排斥；UI 展示最近检查时间、是否过期、无法访问原因。
+//   ⚠️ 还有一条她说过的底线：**不能宣称"浏览器在插件关闭期间一直监听磁盘"**——
+//   这个检查只在"面板打开/回到资料库"这一刻发生，关掉页面就没有任何东西在跑。
+//
+// 这里只放**判据**（纯函数，能单测）："这一趟该不该自动查"。真去查由控制器调 `checkChanges`。
 
+const DEFAULT_INTERVAL_MS = 10 * 60 * 1000;     // 十分钟内查过一次就不再查（她自己也能随时点"检查变化"）
+const MIN_INTERVAL_MS = 30 * 1000;             // 兜底下限：再频繁也不许 30 秒内连查两次
 
-
-
-
-
-
-
-
-
-
-
-
-
-const DEFAULT_INTERVAL_MS = 10 * 60 * 1000;     
-const MIN_INTERVAL_MS = 30 * 1000;             
-
-
-
-
-
-
-
+/**
+ * @returns {{run:boolean, reason:string, interval_ms:number, age_ms:number|null}}
+ *   reason：`ok` / `never-checked` 时 run=true；
+ *           `checked-recently`（刚查过）/ `write-task-running`（有写任务在跑，让路）/
+ *           `library-unavailable`（库没接手或没权限）/ `check-in-flight`（上一次还没跑完）
+ */
 function autoCheckDecision({ lastCheckAt = null, nowMs = Date.now(), writeTaskRunning = false, libraryAvailable = true, checkInFlight = false, intervalMs = DEFAULT_INTERVAL_MS } = {}) {
   const interval = Math.max(MIN_INTERVAL_MS, Number(intervalMs) || DEFAULT_INTERVAL_MS);
   if (!libraryAvailable) return { run: false, reason: 'library-unavailable', interval_ms: interval, age_ms: null };
@@ -29654,7 +30197,7 @@ function autoCheckDecision({ lastCheckAt = null, nowMs = Date.now(), writeTaskRu
   return { run: true, reason: 'ok', interval_ms: interval, age_ms: age };
 }
 
-
+// 「这一份检查记号还新不新」（面板上那一行要如实说"上次是什么时候、算不算过期"）
 function localCheckFreshness({ state = null, nowMs = Date.now(), intervalMs = DEFAULT_INTERVAL_MS } = {}) {
   const interval = Math.max(MIN_INTERVAL_MS, Number(intervalMs) || DEFAULT_INTERVAL_MS);
   const at = state?.at ? String(state.at) : null;
@@ -29666,7 +30209,7 @@ function localCheckFreshness({ state = null, nowMs = Date.now(), intervalMs = DE
   return { at, age_ms: age, fresh: age < interval, label, stale: age >= interval };
 }
 
-
+// 那一行要说的整句话（**包含"为什么没查"** —— 审计要求展示"无法访问原因"）
 function localCheckLine({ state = null, decision = null, nowMs = Date.now() } = {}) {
   if (decision && !decision.run && decision.reason !== 'checked-recently' && decision.reason !== 'ok') {
     const why = {
@@ -29677,10 +30220,10 @@ function localCheckLine({ state = null, decision = null, nowMs = Date.now() } = 
     return `本地变化自动检查：这次没查 —— ${why}`;
   }
   const freshness = localCheckFreshness({ state, nowMs });
-  
-  
-  
-  
+  // ⚠️ 2026-09-19（GPT 独立复核指出、我复核确认）：**不许**把这一行写成"已自动检查所有本地修改"。
+  //   它实际覆盖：对话位置 / 目录变化 / 附件本体 / **你改过的正文**（3.0.106 起补上的那一块）。
+  //   仍然**不覆盖**："页面关着的时候磁盘上发生了什么"（那一刻没有任何东西在跑）——
+  //   所以这一行**只说它真做了的事**，并把"只在打开面板那一刻发生"写在明面上。
   const bodyNote = String(state?.body_scan_note || '').trim();
   const detail = state?.pending ? ` · 上次有 ${state.pending} 项待确认` : '';
   return `本地变化自动检查：${freshness.label}${detail}${bodyNote ? ` · ${bodyNote}` : ''}。`
@@ -29849,9 +30392,11 @@ async function runDiagnosticExport({appController,taskIds=[],includeManifests=tr
 
 const IGNORE_SOURCE_LABEL=Object.freeze({'windows-explorer':c('shell.manage.source.windows'),'chatgpt-title':c('shell.manage.source.chatgpt.title')});
 function ignoreSourceLabel(source){return IGNORE_SOURCE_LABEL[String(source||'')]||c('shell.manage.source.unknown')}
-/* [REMOVED-2026-10-08] 依据：用户 2026-10-08 定「忽略 = 这次不处理」——
-   原来这里有一份 `ignoredManagementGroups()`，专门喂「已忽略」那一整页（本地目录 + 标题建议 + 取消忽略）。
-   整页已删（准绳 6），这份分组函数也一并删掉，不留死代码。 */
+function ignoredManagementGroups(rules={}) {
+  const folders=[...new Set((rules?.ignored_folders||[]).map((value)=>String(value||'').trim()).filter(Boolean))].map((value)=>({value,title:value.split('/').filter(Boolean).at(-1)||value,source:'windows-explorer'}));
+  const titleFormats=(rules?.ignored_title_formats||[]).map((value)=>({field:String(value?.field||''),connector:String(value?.connector??''),source:'chatgpt-title'})).filter((value)=>value.field);
+  return {folders,title_formats:titleFormats};
+}
 function lastSyncLabel(lastSync) {
   if(!lastSync?.last_success_at)return c('shell.dock.sync.not.yet');
   const ms=Date.parse(lastSync.last_success_at); if(Number.isNaN(ms))return c('shell.dock.sync.ok');
@@ -30083,14 +30628,14 @@ function ruleSeedTitleFormat(seed={}) {
 
 
 
-/* [REV-2026-10-08] 用户 2026-10-08 锁定的**两种卡片形态**（其余一律 auto、不许出卡）：
-     ① 落点矛盾（`conflict/split-vector`）：下拉里是**文件夹名**（未归类/占卜/测试/视频/项目名…），
-        主按钮 = **所有层一起归到这个文件夹**（缺层补齐）；忽略 = 这次不处理。
-        ⚠️ **不是**"固定四层"，**不是**"选格式"。
-     ② 网页新命名（`title-candidate`）：候选是**本地文件夹名**，有候选 / 没候选两态；
-        **没候选时主按钮不灰**（照样能登记成自命名规则，文件夹以后自建、建好自动归位）。
-     忽略一律只有**一颗**（准绳 6：这次不处理，不写 `ignored_folders` / `ignored_title_formats`）。
-     翻页靠滚轮（见 `pendingLayer` 上的 wheel 监听），界面上没有「看下一条」按钮。 */
+// [REV-2026-10-08] 用户 2026-10-08 锁定的**两种卡片形态**（其余一律 auto、不许出卡）：
+//   ① 落点矛盾（`conflict/split-vector`）：下拉里是**文件夹名**（未归类/占卜/测试/视频/项目名…），
+//      主按钮 = **所有层一起归到这个文件夹**（缺层补齐）；忽略 = 这次不处理。
+//      ⚠️ **不是**"固定四层"，**不是**"选格式"。
+//   ② 网页新命名（`title-candidate`）：候选是**本地文件夹名**，有候选 / 没候选两态；
+//      **没候选时主按钮不灰**（照样能登记成自命名规则，文件夹以后自建、建好自动归位）。
+//   忽略一律只有**一颗**（准绳 6：这次不处理，不写 `ignored_folders` / `ignored_title_formats`）。
+//   翻页靠滚轮（见 `pendingLayer` 上的 wheel 监听），界面上没有「看下一条」按钮。
 function pendingLocalFolder(candidate = {}) {
   return String(candidate.folder || candidate.value || candidate.label || '').trim();
 }
@@ -30146,11 +30691,11 @@ function pendingResolutionFeedback({decision,beforeKey,afterPending=[],error=nul
 
 
 
-/* [REV-2026-10-08] ① 落点矛盾的候选 = **文件夹名**（用户 2026-10-08 锁定：下拉里是
-   "未归类 / 占卜 / 测试 / 视频 / 项目名…"，**不是**"选格式"、也**不是**"固定四层"）。
-   候选来源：这条对话各层现在落到的文件夹（`representations`）+ 库里在用的分类/规则目标
-   （`pairingState.local_candidates` 的 folder）+ 兜底「未归类」。
-   ⚠️ 一律**渲染成下拉可选**（`mode:'choice'`）——哪怕只有一个候选，用户也要能看清落点。 */
+// [REV-2026-10-08] ① 落点矛盾的候选 = **文件夹名**（用户 2026-10-08 锁定：下拉里是
+//   "未归类 / 占卜 / 测试 / 视频 / 项目名…"，**不是**"选格式"、也**不是**"固定四层"）。
+//   候选来源：这条对话各层现在落到的文件夹（`representations`）+ 库里在用的分类/规则目标
+//   （`pairingState.local_candidates` 的 folder）+ 兜底「未归类」。
+//   ⚠️ 一律**渲染成下拉可选**（`mode:'choice'`）——哪怕只有一个候选，用户也要能看清落点。
 function pendingPlacementPresentation(item={},pairing={}){
   const fromReps=[...new Set((item.major?.representations||[]).map((rep)=>rep?.to_folder||logicalFolder(rep?.to,rep?.kind)).filter(Boolean))];
   const fromLibrary=[...new Set((pairing.local_candidates||[]).filter((candidate)=>!candidate.ignored).map((candidate)=>String(candidate.folder||'').trim()).filter(Boolean))];
@@ -30279,7 +30824,7 @@ button,input,select{font:inherit}.hidden{display:none!important}
 /* ⚠️ 2026-10-01 真机：任务在跑的那一行里原来还塞着一整句安慰话（「已提交内容不会因暂停重做…」）——
    她的原话是「状态栏它的信息非常的杂乱」。那一句**不是删掉**，是挪到「查看详情」那一层里
    （那一层本来就是整段事件流水），跑任务时这一行只留：我在哪 · 正在干什么 · 进度 · 按钮。 */
-.dock.task-running .dock-meta{display:none}.dock-task{min-width:0;display:flex;align-items:center;justify-content:flex-end;flex-direction:row;gap:8px}.dock-action{border:0;background:transparent;padding:2px 0;font:inherit;font-size:14px;color:var(--muted-strong);white-space:nowrap}.dock-action:not(:disabled){cursor:pointer;color:var(--accent);font-weight:700}.dock-action.quiet-link{color:#6b6f77;font-weight:600}.dock-action.quiet-link:hover{color:var(--accent)}.dock-action:disabled{cursor:default}.pause-task{border:0;background:transparent;padding:3px 0;color:var(--warm);font-size:13px;cursor:pointer}.pause-task:disabled{opacity:.65;cursor:default}.dock-action.busy::before{content:"";display:inline-block;width:7px;height:7px;margin-right:5px;border:1px solid currentColor;border-right-color:transparent;border-radius:50%;animation:${motion.anim('spin')}}.dock-dismiss{border:0;background:transparent;padding:2px 0 2px 6px;font-size:12px;line-height:1;color:var(--muted);cursor:pointer}.dock-dismiss:hover{color:var(--text)}.dock-dismiss{border:0;background:transparent;padding:2px 0 2px 6px;font-size:12px;line-height:1;color:var(--muted);cursor:pointer}.dock-dismiss:hover{color:var(--text)}/* ⚠️ 2026-10-01 真机：这一档原来 min-height 是 **116px**（还配 17px 大字）——
+.dock.task-running .dock-meta{display:none}.dock-task{min-width:0;display:flex;align-items:center;justify-content:flex-end;flex-direction:row;gap:8px}.dock-action{border:0;background:transparent;padding:2px 0;font:inherit;font-size:14px;color:var(--muted-strong);white-space:nowrap}.dock-action:not(:disabled){cursor:pointer;color:var(--accent);font-weight:700}.dock-action.quiet-link{color:#6b6f77;font-weight:600}.dock-action.quiet-link:hover{color:var(--accent)}.dock-action:disabled{cursor:default}.pause-task{border:0;background:transparent;padding:3px 0;color:var(--warm);font-size:13px;cursor:pointer}.pause-task:disabled{opacity:.65;cursor:default}.dock-action.busy::before{content:"";display:inline-block;width:7px;height:7px;margin-right:5px;border:1px solid currentColor;border-right-color:transparent;border-radius:50%;animation:${motion.anim('spin')}}.dock-dismiss{border:0;background:transparent;padding:2px 0 2px 6px;font-size:12px;line-height:1;color:var(--muted);cursor:pointer}.dock-dismiss:hover{color:var(--text)}/* ⚠️ 2026-10-01 真机：这一档原来 min-height 是 **116px**（还配 17px 大字）——
    任务一跑，工作区从 542 掉到 464（少看两三行对话）。她的原话：「状态栏占的位置太大了」。 */
 .dock.task-running{min-height:48px;height:auto;padding-top:7px;padding-bottom:7px}.dock.task-running .dock-main{font-size:14px;max-width:420px}.dock.task-running .dock-meta{font-size:11px;max-width:420px}.dock.task-running .dock-main,.dock.task-running .dock-meta{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.35}.dock.full-status .dock-main,.dock.full-status .dock-meta{line-height:1.3}.dock.task-running .dock-kicker{font-size:12px}.dock.task-running .dock-action{font-size:14px}.dock.task-running .pause-task{font-size:13px}.task-progress{width:144px;display:grid;gap:2px}.dock.task-running .task-progress{width:164px;gap:4px}.progress-line{display:grid;grid-template-columns:42px minmax(0,1fr) 34px;gap:5px;align-items:center;font-size:7.2px;color:var(--muted)}.dock.task-running .progress-line{font-size:8.5px;grid-template-columns:48px minmax(0,1fr) 38px}.progress-track{height:3px;border-radius:99px;background:rgba(61,85,121,.10);overflow:hidden}.dock.task-running .progress-track{height:5px}.progress-track i{display:block;height:100%;width:0;background:var(--accent);border-radius:inherit;transition:${motion.trans('progressFill')}}.progress-value{text-align:right;font-variant-numeric:tabular-nums}.progress-line.item .progress-track i{opacity:.72}
 /* ⚠️ 2026-10-01 真机：她指着设置那一站右边问「为什么会有这么长的一个滑动条」——
@@ -30532,11 +31077,6 @@ function installBrowserApp({
 
   let manageViewKind=null;
   
-  
-  
-  
-  
-  
 
 
 
@@ -30734,8 +31274,6 @@ function installBrowserApp({
 if(busy&&action!=='details'){if(action==='resume_full_save'||action==='resume_attachment_repair'){resumeRequested=action==='resume_full_save'?'full-save':'attachment-repair';emitStatusMessage(c('shell.dock.pausing.auto.resume'))}return}if(action==='details'){await openStatusDetails();return}if(action==='view_pending'){await activateStation('manage',{completedTask:true});if(pending.length)openPending();return}if(action==='resume_full_save'){resumeHold=false;ringPaused=false;await runFullSave({resume:true});return}if(action==='resume_attachment_repair'){await runAttachmentRepair();return}if(action==='view_attachments'){await activateStation('manage');const entry=$('[data-manage="attachments"]');if(entry&&activeManage!==entry)await openManage(entry);}});
   function latestAttachmentTask(){return selectStatusTask(snapshot)}
   function renderDock(){if(busy){dock.classList.remove('dock-hidden');return;}dock.classList.remove('task-summary');if(activeLongTask==='full-save-planning'){dock.classList.remove('dock-hidden');dock.classList.add('task-running');dockKicker.textContent=c('shell.dock.settings.title');dockMain.textContent=c('shell.dock.settings.sub');dockMeta.textContent='';setDockAction(fullSaveTarget==='conversations'?c('shell.dock.plan.only.conversations'):fullSaveTarget==='attachments'?c('shell.dock.plan.only.attachments'):c('shell.dock.plan.both'));return}else dock.classList.remove('task-running');const transient=statusEvents.current(),view=statusBarPresentation(snapshot,{station,selecting:selectionExportOpen},{command:commandAck,transientEvent:transient,countsKnown:!snapshotLoading});const live=view.state==='running'||view.state==='paused',needsAttention=['error','warning','attention','failed'].includes(String(view.state||''));dock.classList.toggle('dock-hidden',!(live||needsAttention||transient||commandAck));dock.classList.toggle('task-running',live);dockKicker.textContent=view.kicker;dockMain.textContent=view.main;dockMain.title=view.main||'';dockMeta.textContent=view.meta;
-    
-    
     dockDismiss?.classList.toggle('hidden',!(transient&&transient.expires_at===null&&!live));
     if(pending.length&&!live)setDockAction(c('shell.manage.view.pending'),'view_pending');else setDockAction(view.action_label||c('shell.dock.view.details'),view.action||'details')}
   
@@ -31462,9 +32000,8 @@ setPanelHeight()}}
   const manageLayoutObserver=typeof windowImpl.ResizeObserver==='function'?new windowImpl.ResizeObserver(()=>syncManageTarget()):null;
   manageLayoutObserver?.observe($('[data-view="manage"]'));
   function followManageTarget(obj,duration=680){const raf=windowImpl.requestAnimationFrame||((fn)=>setTimeout(()=>fn(Date.now()),16));const start=(windowImpl.performance?.now?.()??Date.now());const tick=(now)=>{if(activeManage!==obj)return;const target=manageTargetRect();Object.assign(obj.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`});if(activeObject){const child=objectTargetRectFromManageRect(target);Object.assign(activeObject.style,{left:`${child.left}px`,top:`${child.top}px`,width:`${child.width}px`,height:`${child.height}px`})}if((now-start)<duration)raf(tick)};raf(tick)}
-  async function openManage(obj){if(activeManage)return;activeManage=obj;await renderManageBody(obj);rememberPanelResume();const trigger=obj.getBoundingClientRect();const ph=documentImpl.createElement('div');ph.className='manage-placeholder';ph.style.height=`${trigger.height}px`;obj.parentNode.insertBefore(ph,obj);obj._origin={parent:ph.parentNode,next:ph.nextSibling,placeholder:ph,rect:{left:trigger.left,top:trigger.top,width:trigger.width,height:trigger.height}};overlayHost.open('focus',focusLayer,{openClass:'active'});focusLayer.appendChild(obj);paintManageFocusState(true);obj.classList.add('lifted');Object.assign(obj.style,{left:`${trigger.left}px`,top:`${trigger.top}px`,width:`${trigger.width}px`,height:`${trigger.height}px`});setPanelHeight();followManageTarget(obj);requestAnimationFrame(()=>obj.classList.add('expanded'));}
-  function manageOriginRect(origin){const live=origin?.placeholder?.getBoundingClientRect?.();if(live&&(live.width>1||live.height>1))return live;return origin?.rect||live||null}
-  async function closeManage(immediate=false){if(!activeManage)return;const obj=activeManage;obj.dataset.closing='1';if(activeObject)await closeObject(true);const origin=obj._origin,ph=origin?.placeholder,target=manageOriginRect(origin);if(!immediate&&target&&(target.width>1||target.height>1)){const current=obj.getBoundingClientRect();Object.assign(obj.style,{left:`${current.left}px`,top:`${current.top}px`,width:`${current.width}px`,height:`${current.height}px`});requestAnimationFrame(()=>{obj.style.height=`${target.height}px`});await new Promise(r=>setTimeout(r,300));obj.classList.remove('expanded');Object.assign(obj.style,{height:`${target.height}px`});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));Object.assign(obj.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`});await new Promise(r=>setTimeout(r,350));}else obj.classList.remove('expanded');obj.style.transition='none';ph?.parentNode?.insertBefore(obj,ph);ph?.remove();obj.classList.remove('lifted');obj.removeAttribute('style');delete obj._origin;delete obj.dataset.closing;activeManage=null;manageViewKind=null;overlayHost.close('focus');paintManageFocusState(false);setPanelHeight();requestAnimationFrame(()=>obj.style.removeProperty('transition'))}
+  async function openManage(obj){if(activeManage)return;activeManage=obj;await renderManageBody(obj);rememberPanelResume();const trigger=obj.getBoundingClientRect();const ph=documentImpl.createElement('div');ph.className='manage-placeholder';obj.parentNode.insertBefore(ph,obj);obj._origin={parent:ph.parentNode,next:ph.nextSibling,placeholder:ph};overlayHost.open('focus',focusLayer,{openClass:'active'});focusLayer.appendChild(obj);paintManageFocusState(true);obj.classList.add('lifted');Object.assign(obj.style,{left:`${trigger.left}px`,top:`${trigger.top}px`,width:`${trigger.width}px`,height:`${trigger.height}px`});setPanelHeight();followManageTarget(obj);requestAnimationFrame(()=>obj.classList.add('expanded'));}
+  async function closeManage(immediate=false){if(!activeManage)return;const obj=activeManage;obj.dataset.closing='1';if(activeObject)await closeObject(true);const origin=obj._origin,ph=origin?.placeholder,target=ph?.getBoundingClientRect();if(!immediate&&target){const current=obj.getBoundingClientRect();Object.assign(obj.style,{left:`${current.left}px`,top:`${current.top}px`,width:`${current.width}px`,height:`${current.height}px`});requestAnimationFrame(()=>{obj.style.height=`${target.height}px`});await new Promise(r=>setTimeout(r,300));obj.classList.remove('expanded');Object.assign(obj.style,{height:`${target.height}px`});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));Object.assign(obj.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`});await new Promise(r=>setTimeout(r,350));}else obj.classList.remove('expanded');obj.style.transition='none';ph?.parentNode?.insertBefore(obj,ph);ph?.remove();obj.classList.remove('lifted');obj.removeAttribute('style');delete obj._origin;delete obj.dataset.closing;activeManage=null;manageViewKind=null;overlayHost.close('focus');paintManageFocusState(false);setPanelHeight();requestAnimationFrame(()=>obj.style.removeProperty('transition'))}
 
   async function renderManage(){if(!busy)await refreshSnapshot();}
   async function renderManageBody(obj){const kind=manageViewKind||obj.dataset.manage,body=$('[data-manage-body]',obj);if(kind==='library')renderConversationBody(body);if(kind==='rules')renderRulesBody(body);if(kind==='attachments')renderAttachmentCenterBody(body);}
@@ -31694,10 +32231,8 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
 
     body.innerHTML=manageView.rulesPageMarkup({rows:(snapshot.rules?.rules||[]).map((r)=>({id:r.rule_id,field:r.field,folder:ruleTargetFolder(r),connectorLabel:r.connector===' '?c('shell.manage.delimiter.space'):r.connector||c('shell.manage.delimiter.none')}))});
     wireManageClose(body);
-    
     $('[data-new-rule]',body)?.addEventListener('click',()=>{void openRule({source:'new'})});
     $$('[data-rule-id]',body).forEach((row)=>row.addEventListener('click',()=>{void openRule({source:'rule',rule:(snapshot.rules.rules||[]).find((r)=>r.rule_id===row.dataset.ruleId)})}));
-    
 
   }
   
@@ -32398,9 +32933,8 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
 
   function objectTargetRectFromManageRect(r){const side=4,topInset=4,bottomInset=6;return{left:r.left+side,top:r.top+topInset,width:Math.max(0,r.width-side*2),height:Math.max(0,r.height-topInset-bottomInset)}}
   function objectTargetRect(){return objectTargetRectFromManageRect(activeManage?.getBoundingClientRect?.()||manageTargetRect())}
-  async function openObject(row,renderEditor){if(activeObject||!activeManage)return;activeObject=row;const r=row.getBoundingClientRect(),target=objectTargetRect(),ph=documentImpl.createElement('div');ph.className='object-placeholder';ph.style.height=`${r.height}px`;row.parentNode.insertBefore(ph,row);row._objectOrigin={parent:ph.parentNode,next:ph.nextSibling,placeholder:ph,rect:{left:r.left,top:r.top,width:r.width,height:r.height}};renderEditor($('[data-object-editor]',row));focusLayer.appendChild(row);row.classList.add('object-open');Object.assign(row.style,{left:`${r.left}px`,top:`${r.top}px`,width:`${r.width}px`,height:`${r.height}px`});requestAnimationFrame(()=>Object.assign(row.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`}));}
-  function objectOriginRect(origin){if(!origin?.parent)return null;const live=origin?.placeholder?.getBoundingClientRect?.();if(live&&(live.width>1||live.height>1))return live;return origin?.rect||live||null}
-  async function closeObject(immediate=false,{removeAfter=false}={}){if(!activeObject)return;const row=activeObject,origin=row._objectOrigin,ph=origin?.placeholder,target=objectOriginRect(origin);if(!immediate&&target&&(target.width>1||target.height>1)){Object.assign(row.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`});await new Promise(r=>setTimeout(r,360));}row.style.transition='none';ph?.parentNode?.insertBefore(row,ph);ph?.remove();row.classList.remove('object-open');row.removeAttribute('style');row.querySelector('[data-object-editor]').innerHTML='';delete row._objectOrigin;activeObject=null;requestAnimationFrame(()=>row.style.removeProperty('transition'));if(removeAfter){row.style.overflow='hidden';row.style.background='var(--accent-soft)';row.style.transition='height .28s var(--camera),min-height .28s var(--camera),padding .28s var(--camera),border-color .2s ease';row.style.height=`${row.getBoundingClientRect().height}px`;await new Promise(r=>setTimeout(r,120));requestAnimationFrame(()=>{row.style.height='0';row.style.minHeight='0';row.style.paddingTop='0';row.style.paddingBottom='0';row.style.borderColor='transparent'});await new Promise(r=>setTimeout(r,300));row.remove()}
+  async function openObject(row,renderEditor){if(activeObject||!activeManage)return;activeObject=row;const r=row.getBoundingClientRect(),target=objectTargetRect(),ph=documentImpl.createElement('div');ph.className='object-placeholder';row.parentNode.insertBefore(ph,row);row._objectOrigin={parent:ph.parentNode,next:ph.nextSibling,placeholder:ph};renderEditor($('[data-object-editor]',row));focusLayer.appendChild(row);row.classList.add('object-open');Object.assign(row.style,{left:`${r.left}px`,top:`${r.top}px`,width:`${r.width}px`,height:`${r.height}px`});requestAnimationFrame(()=>Object.assign(row.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`}));}
+  async function closeObject(immediate=false,{removeAfter=false}={}){if(!activeObject)return;const row=activeObject,origin=row._objectOrigin,ph=origin?.placeholder,target=ph?.getBoundingClientRect();if(!immediate&&target){Object.assign(row.style,{left:`${target.left}px`,top:`${target.top}px`,width:`${target.width}px`,height:`${target.height}px`});await new Promise(r=>setTimeout(r,360));}row.style.transition='none';ph?.parentNode?.insertBefore(row,ph);ph?.remove();row.classList.remove('object-open');row.removeAttribute('style');row.querySelector('[data-object-editor]').innerHTML='';delete row._objectOrigin;activeObject=null;requestAnimationFrame(()=>row.style.removeProperty('transition'));if(removeAfter){row.style.overflow='hidden';row.style.background='var(--accent-soft)';row.style.transition='height .28s var(--camera),min-height .28s var(--camera),padding .28s var(--camera),border-color .2s ease';row.style.height=`${row.getBoundingClientRect().height}px`;await new Promise(r=>setTimeout(r,120));requestAnimationFrame(()=>{row.style.height='0';row.style.minHeight='0';row.style.paddingTop='0';row.style.paddingBottom='0';row.style.borderColor='transparent'});await new Promise(r=>setTimeout(r,300));row.remove()}
     
 
     if(row.hasAttribute('data-rule-new-temp'))row.remove();}
@@ -32523,6 +33057,12 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
     }
     return null;
   }
+  
+  
+  
+  
+  
+  
   async function openRule(seed={}){
     const existing=seed.rule||{};
     const currentKind=manageViewKind||activeManage?.dataset.manage||null;
@@ -32772,10 +33312,10 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
     $('[data-pending-copy]',pendingLayer).textContent=d.copy;
     setPendingFeedback('');
     const extra=$('[data-pending-extra]',pendingLayer),actions=$('[data-pending-actions]',pendingLayer);
-    /* [REV-2026-10-08] 用户 2026-10-08 锁定的**两种卡片形态**：
-         ① 落点矛盾（`conflict/split-vector`）→ 「选落点」那一套（下拉里是**文件夹名**）；
-         ② 网页命名（`title-candidate`）  → 「网页命名」那一套（候选是**本地文件夹名**，两态）。
-       别的类型根本不会进 `pending`（控制器过闸只放行 where:'pending' 的 3 种）。 */
+    // [REV-2026-10-08] 用户 2026-10-08 锁定的**两种卡片形态**：
+    //   ① 落点矛盾（`conflict/split-vector`）→ 「选落点」那一套（下拉里是**文件夹名**）；
+    //   ② 网页命名（`title-candidate`）  → 「网页命名」那一套（候选是**本地文件夹名**，两态）。
+    // 别的类型根本不会进 `pending`（控制器过闸只放行 where:'pending' 的 3 种）。
     const isPlacement=item.major?.type==='conflict'&&item.major?.subtype==='split-vector';
     const placement=isPlacement?pendingPlacementPresentation(item,pairingState):null;
     let selectedFolder=placement?placement.value:null;pendingSelectedFolder=selectedFolder;
@@ -32789,7 +33329,7 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
     extra.insertAdjacentHTML('beforeend',manageView.pendingDisabledNotesMarkup(model.actions));
     const pairSelect=$('[data-pending-pair-select]',extra),pairSearch=$('[data-pending-pair-search]',extra);
     if(pairSelect)pairSelect.addEventListener('change',()=>{if(pairSelect.value===''){selectedPair=null;return}const index=Number(pairSelect.value);selectedPair=Number.isInteger(index)&&index>=0?pairingRows[index]:null;if(selectedPair&&pairSearch)pairSearch.value=String(selectedPair.folder||'')});
-    /* ②③ 的输入框就是**文件夹名**那一格：没候选时留空 = 只登记规则（主按钮不灰）。 */
+    // ②③ 的输入框就是**文件夹名**那一格：没候选时留空 = 只登记规则（主按钮不灰）。
     const typedPair=()=>{const raw=String(pairSearch?.value||'').trim();if(!raw)return null;const hit=pairingRows.find((row)=>String(row.folder||row.label||'').trim()===raw);return hit||{folder:raw,typed:true}};
     if(pairSearch)pairSearch.addEventListener('input',()=>{const query=String(pairSearch.value||'').trim().toLowerCase();if(pairSelect)[...pairSelect.options].forEach((option,index)=>{if(index===0)return;option.hidden=Boolean(query&&!String(option.textContent||'').toLowerCase().includes(query))})});
     /* [REMOVED-2026-10-08] 依据 v10（`60_工程文档/11_主轴重构_2026-10-07/待处理_终版三格_v10.html`）：
@@ -32804,9 +33344,9 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
     
 
     actions.onclick=(e)=>{const button=e.target.closest?.('[data-pending-action]');if(!button||button.disabled)return;const action=model.actions[Number(button.dataset.pendingAction)];if(!action)return;
-      /* ① 落点：主按钮 = 把**所有层一起**归到选中的那个分类文件夹（缺层补齐）。 */
+      // ① 落点：主按钮 = 把**所有层一起**归到选中的那个分类文件夹（缺层补齐）。
       let payload=action.decision==='use-folder'?{get folder(){return selectedFolder}}:{};
-      /* ②③ 网页命名：输入框/下拉里选的是**本地文件夹名**；没填也能走（只登记规则）。 */
+      // ②③ 网页命名：输入框/下拉里选的是**本地文件夹名**；没填也能走（只登记规则）。
       if(action.decision==='pair-local'){const picked=selectedPair||typedPair();if(!picked)payload={};else payload={folder:picked.folder}}
       resolvePending(action.decision,payload)};
   }
@@ -32840,11 +33380,13 @@ $('[data-diagnostic-export]',scope)?.addEventListener('click',async e=>{e.stopPr
     /* [REV-2026-10-10 · 83 条 D51] `ignore-all` 这条分支**已删**：全源码没有任何地方产生它，
        （卡片只回 `not-now` 或具体决策），是一条**不可达分支**。原来那句 `ignore-all` 的文案键
        也随它一起没人用了 —— 键留着不影响（`shell.manage.ignore.not.now`）。 */
-    const data={};if(payload?.folder!==undefined)data.folder=payload.folder;if(payload?.field!==undefined)data.field=payload.field;if(payload?.connector!==undefined)data.connector=payload.connector;const beforeKey=item.key||'';try{setPendingFeedback(decision==='use-folder'?c('shell.manage.organizing.by.position'):c('shell.dock.busy.processing'),'working');setPendingWorking(true);setBusy(true,c('shell.manage.processing.local.changes'));const result=await appController.resolvePending(item,decision,data);if(result.status==='open-rule'){
+    const data={};if(payload?.folder!==undefined)data.folder=payload.folder;if(payload?.field!==undefined)data.field=payload.field;if(payload?.connector!==undefined)data.connector=payload.connector;const beforeKey=item.key||'';try{setPendingFeedback(decision==='use-folder'?c('shell.manage.organizing.by.position'):c('shell.dock.busy.processing'),'working');setPendingWorking(true);setBusy(true,c('shell.manage.processing.local.changes'));const result=await appController.resolvePending(item,decision,data);if(result.status==='open-rule'){closePending();
+      
+
+
       const seed=result.seed||{};
       await registerDecisionToRulePage(seed);
       return}const audit=await appController.checkChanges({autoSettle:true,mode:'quick'});pending=audit.pending||[];if(audit.pairing_snapshot)pairingState=audit.pairing_snapshot;pendingIndex=Math.min(pendingIndex,Math.max(0,pending.length-1));const feedback=pendingResolutionFeedback({decision,beforeKey,afterPending:pending});if(pending.length){renderPending();if(feedback.tone!=='ok')setPendingFeedback(feedback.message,feedback.tone)}else{closePending();emitStatusMessage(result?.message||c('shell.manage.change.handled'))}await refreshSnapshot()}catch(e){const feedback=pendingResolutionFeedback({decision,beforeKey,error:e});setPendingFeedback(feedback.message,feedback.tone);emitStatusMessage(feedback.message)}finally{setPendingWorking(false);setBusy(false)}}
-  
   async function registerDecisionToRulePage(seed={}){
     const rulesSeed={...seed};
     if(seed.source==='remote-title')Object.assign(rulesSeed,{source:'remote-title',field:seed.field,connector:seed.connector,note:seed.note||c('shell.manage.from.remote.title'),seedTitleFormat:{field:seed.field,connector:seed.connector}});
@@ -33791,14 +34333,14 @@ const { attachmentDiagnostics } = require('../assets/attachment-diagnostics');
 const { conversationAttachmentClosure, normalAttachmentDebt } = require('../domain/product-invariants');
 const { deriveSystemTruth } = require('./status-model');
 const { VERSION_CENTER } = require('../version-center');
-
-
+// ⚠️ 2026-09-30：`assets/account-asset-audit.js` 那个联网对账引擎整个删掉了（第 6 批），
+//   所以诊断包里**不再收那份对账账**（5.8MB 的那种），`account_asset_audit` 那个字段也一起不再传。
 
 const LAST_SYNC_PATH=`${META_ROOT}/last-sync.json`;
 const ATTACHMENT_REGISTRY_PATH=`${META_ROOT}/attachments.json`;
 const INDEX_PATH=`${META_ROOT}/index.json`;
 
-
+// 日志/追踪路径的匹配式（原来写死了老位置的正则，账本搬家后必须跟着规范位置走）
 function escapeRegExp(value){return String(value).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
 const LOGS_PATH_PATTERN=new RegExp(`^${escapeRegExp(META_LOGS_ROOT)}/\\d{4}-\\d{2}-\\d{2}/[^/]+\\.json$`);
 const TRACES_PATH_PATTERN=new RegExp(`^${escapeRegExp(META_TRACES_ROOT)}/\\d{4}-\\d{2}-\\d{2}/[^/]+/[^/]+\\.json$`);
@@ -33906,8 +34448,8 @@ async function createDiagnosticPack({
       ['manifests/attachment-registry-summary.json',registrySummary],
       ['manifests/failure-taxonomy.json',taxonomy],
     ]){entries.push({name,data:encodeJson(value)});includedManifests.push(name);}
-    
-    
+    // G3：不再读取 .ai-chat-flow/task-checkpoints/ —— 该目录从未被任何生产路径写入
+    // （旧 persistCheckpoint 恒 no-op），读了恒为空，属假承诺。真实断点续跑见 last-sync 游标与审计 manifest。
   }
   const created=now();
   const createdAt=created instanceof Date?created.toISOString():new Date(created).toISOString();
@@ -33980,6 +34522,36 @@ module.exports={hasError:error=>!!error&&typeof error==='object'&&directoryError
 
 
 
+// error-report.js —— 「错」到「她面前那一句话」的**唯一一处**
+//
+// 她 2026-10-01 定的总规矩（这一条是接下一条线的根）：
+//   「**不要给我莫名其妙的报错**……为什么会莫名其妙地报错？**就是因为他们的职责没有划清楚**，
+//    就是因为他**没有闭环**才会莫名其妙的报错。」
+// → 落地：**凡是能冒到她面前的错，必须三样齐全**：
+//     ① 一句人话（不说术语、不说码）· ② **我们的东西动没动** · ③ **一条出路**。
+//   三样缺一，就不许把它当成一句报错甩给她。
+//
+// 为什么要有这一个模块（而不是各处各写一句）：
+//   · 这份代码里有 **两百多个**内部代号（`placement_requires_raw` / `content_state_invalid` / …）。
+//     以前它们是这样冒出来的：`ui-actions` 里 `say(动作名 + '没做成：' + error.message)` ——
+//     `error.message` 常常是英文、是术语、是"某个文件读不出来"，**没有"动没动"、也没有"下一步"**。
+//   · 于是同一件事在不同按钮上有不同说法，谁也不知道漏了哪一条。
+//   · 现在：**码 → 8 类根因 → 人话 / 动没动 / 出路**，一张表；界面只调 `describeError()`。
+//     `tests/closure-error-report.test.js` 有一道守卫：**源码里新出现的任何码，表里没有就红**
+//     —— 想加一个新的错，就必须顺手把这三样写出来（清单清零，写回去就红）。
+//
+// 用法：
+//   const { describeError } = require('./error-report');
+//   const report = describeError(error, { actionLabel: '补货附件' });
+//   report.text        // 给她看的那一整句（人话 + 动没动 + 出路）
+//   report.human       // 只要人话那一句
+//   report.touched     // 'none' | 'kept' | 'partial' | 'unknown'
+//   report.way_out     // 出路那一段
+//   report.cause       // 8 类根因的 id
+//
+// ⚠️ 技术细节（英文原话、栈、码）**不许当标题**，只作为一句附注落在最后，
+//    并且明确写着"给日志用"—— 她不用看懂它，但排查时它必须在。
+// ── 8 类根因（她那份清单就是按这个分的） ─────────────────────────────
 const ROOT_CAUSES = Object.freeze({
   disk_mismatch: '盘上没有那个文件 / 资料库记录记的和盘上对不上',
   unreadable_edit: '无法读取本地修改',
@@ -33993,6 +34565,8 @@ const ROOT_CAUSES = Object.freeze({
 
 
 
+// 「动没动」四档。**这一档是给她看的**，措辞不许含糊 ——
+// 「没有」和「失败」必须分开报（她 2026-09-15 定的）。
 const TOUCHED_TEXT = Object.freeze({
   none: '本次操作未修改文件。',
   rollback_incomplete: '提取入口中可能仍留有新文件或被覆盖的旧文件，不能确认已全部恢复。',
@@ -34003,6 +34577,7 @@ const TOUCHED_TEXT = Object.freeze({
 });
 
 
+// 8 类的默认口径（逐条可以覆盖）。每一条都必须三样齐全，缺一样 = 这个模块自己不合格。
 const CLASS_TEXT = Object.freeze({
   disk_mismatch: {
     human: '库里该有的那一份找不到了，或者资料库记录记的位置和盘上对不上。',
@@ -34012,7 +34587,7 @@ const CLASS_TEXT = Object.freeze({
   unreadable_edit: {
     human: '你改过的那一份里有插件读不懂的地方。',
     touched: 'kept',
-    way_out: '你那一份**一个字都没被改过**；把那一处改回标准写法（或者先把它挪走）再点一次。',
+    way_out: '你那一份一个字都没被改过；把那一处改回标准写法（或者先把它挪走）再点一次。',
   },
   partial_write: {
     human: '写到一半，后面那一步没走完。',
@@ -34040,7 +34615,7 @@ const CLASS_TEXT = Object.freeze({
     way_out: '请检查当前平台的登录状态，稍后重试。若持续失败，请提供诊断信息以排查平台兼容问题。',
   },
   internal_assert: {
-    human: '这一步没做成，而且这不是你操作的问题 —— 是插件自己没接上。',
+    human: '操作未完成（插件内部衔接异常）。',
     touched: 'none',
     way_out: '请保留本次提示，并将最近任务记录提供给维护者排查。',
   },
@@ -34048,12 +34623,15 @@ const CLASS_TEXT = Object.freeze({
 
 
 
+// ── 逐条表 ─────────────────────────────────────────────────────────
+// 每条只写"它和这一类的默认口径不一样"的那几样；一样的就不重复写（一处判据）。
 const ERROR_TABLE = {};
 function define(codes, entry) {
   for (const code of codes) ERROR_TABLE[code] = Object.freeze(entry);
 }
 
 
+// ① 盘上没有那个文件 / 账盘不一致
 define(['content_baseline_raw_missing', 'content_local_representation_missing'], {
   cause: 'disk_mismatch',
   human: '这一条在库里能读到的那几份都不在了（原始和正文都不在）。',
@@ -34071,7 +34649,7 @@ define(['conversation_not_local'], {
 });
 define(['conversation_layers_insufficient'], {
   cause: 'disk_mismatch',
-  human: '这一条要拿出去的那几层一份都没有。',
+  human: '该对话尚未生成可提取的格式文件。',
   way_out: '先在「导出」里存一次；只留了「原始」也行 —— 提取会自己现算。',
 });
 define(['pdf_missing'], {
@@ -34111,25 +34689,26 @@ define(
 );
 
 
+// ② 她改的我读不懂
 define(['local_markdown_parse_failed'], {
   cause: 'unreadable_edit',
   human: '你在这一条的 Markdown 里留了一个没关上的代码块（``` 那三撇没收尾）。',
-  way_out: '把那一处的 ``` 补上再点一次；**别的对话照常做，这一条会被跳过**，你不用停下手上的事。',
+  way_out: '把那一处的 ``` 补上再点一次；别的对话照常做，这一条会被跳过，你不用停下手上的事。',
 });
 define(['local_json_parse_failed'], {
   cause: 'unreadable_edit',
   human: '你在这一条的 JSON 里改出了不合语法的内容。',
-  way_out: '改回合法 JSON 再点一次；**别的对话照常做，这一条会被跳过**。',
+  way_out: '改回合法 JSON 再点一次；别的对话照常做，这一条会被跳过。',
 });
 define(['local_json_semantic_invalid'], {
   cause: 'unreadable_edit',
   human: '你在这一条的 JSON 里改出来的内容，插件读不成一条对话（比如少了对话 ID、或者消息不成对）。',
-  way_out: '把改坏的那一处改回去再点一次；**这一条会被跳过，别的照常**。',
+  way_out: '把改坏的那一处改回去再点一次；这一条会被跳过，别的照常。',
 });
 define(['local_json_human_contribution_invalid'], {
   cause: 'unreadable_edit',
   human: '你在这一条里标的"手动补充/修正"那一段，插件对不上它指的是哪一条消息。',
-  way_out: '把那段标注里指的消息改回原样（或者先删掉那段标注）再点一次；**这一条会被跳过，别的照常**。',
+  way_out: '把那段标注里指的消息改回原样（或者先删掉那段标注）再点一次；这一条会被跳过，别的照常。',
 });
 define(['folder_kind_unknown'], {
   cause: 'unreadable_edit',
@@ -34149,12 +34728,12 @@ define(['rule_invalid'], {
 define(['legacy_conversion_would_erase_messages', 'legacy_index_shape_unrecognized'], {
   cause: 'unreadable_edit',
   human: '这个老库的资料库记录格式插件认不出（怕转过去反而把你的对话弄没）。',
-  way_out: '什么都不用改：**老库原样留着**，插件不会动它。想接过来就先照 3.0 建一个新目录，用「把老库接过来」重新走一次。',
+  way_out: '什么都不用改：老库原样留着，插件不会动它。想接过来就先照 3.0 建一个新目录，用「把老库接过来」重新走一次。',
 });
 define(['legacy_content_unrecognized', 'existing_current_raw_history_normalize_failed'], {
   cause: 'unreadable_edit',
   human: '这一份老格式的内容插件读不成一条对话。',
-  way_out: '这一条会被跳过，**别的照常**；它原样留在库里，你想留着就留着。',
+  way_out: '这一条会被跳过，别的照常；它原样留在库里，你想留着就留着。',
 });
 define(['shortcut_foreign_action_invalid'], {
   cause: 'unreadable_edit',
@@ -34195,10 +34774,11 @@ define(["shortcut_result_record_failed"], {
   "way_out": "请保留新旧文件，查看本次提取记录和日志；核对路径、权限和空间后再操作，不要直接清空入口。"
 });
 
+// ③ 写到一半
 define(['copy_verify_failed', 'local_copy_verify_failed', 'legacy_copy_verify_failed', 'shortcut_copy_verify_failed'], {
   cause: 'partial_write',
   human: '新那一份写下去以后回读核对没对上。',
-  way_out: '再点一次（同一条会接着做）；**旧的那一份一定还在**，不会出现"新的没写、旧的又没了"。',
+  way_out: '再点一次（同一条会接着做）；旧的那一份一定还在，不会出现"新的没写、旧的又没了"。',
 });
 define(['rules_write_verify_failed'], {
   cause: 'partial_write',
@@ -34223,21 +34803,23 @@ define(['commit_partial'], {
 define(['migration_incomplete', 'legacy_source_delete_failed'], {
   cause: 'partial_write',
   human: '老库往新库搬的本轮没搬完。',
-  way_out: '再点一次「把老库接过来」接着搬；**没搬完之前老库一个文件都不会删**。',
+  way_out: '再点一次「把老库接过来」接着搬；没搬完之前老库一个文件都不会删。',
 });
 define(['destination_exists', 'target_exists_with_different_content'], {
   cause: 'partial_write',
   human: '要搬过去的那个位置已经有东西了（而且和这一份不一样）。',
-  way_out: '**两边的都原样留着，一件都没删**。要合，就自己比较一下（或者把目标那个先改名）再点一次。',
+  way_out: '两边的都原样留着，一件都没删。要合，就自己比较一下（或者把目标那个先改名）再点一次。',
 });
 define(['canonical_hash_mismatch', 'readback_mismatch', 'verification_failed', 'copy_failed'], {
   cause: 'partial_write',
   human: '写下去那一份和源头的内容校验值对不上，插件当场停下了。',
-  way_out: '再点一次；**停下的那一刻旧的一份还在**，没有"删了不补"这回事。',
+  way_out: '再点一次；停下的那一刻旧的一份还在，没有"删了不补"这回事。',
 });
 
 
 
+// 状态文件（账本 / 附件台账）读不出来：**这一个她一定会看到**（面板打开时就要读），
+// 所以话要说得最清楚 —— 尤其是"插件其实会自己退回备份"这一句。
 define(['state_file_corrupt', 'empty_file', 'zero_filled', 'read_failed'], {
   cause: 'internal_state',
   human: '无法读取资料库记录或附件记录。请查看诊断中的文件位置和具体错误。',
@@ -34252,16 +34834,17 @@ define(['unreadable'], {
 define(['stat_unavailable'], {
   cause: 'environment',
   human: '这个浏览器不让我看那个文件的大小和改动时间。',
-  way_out: '跳过这一条就行（插件会当它"没法核对"，**不当成改过、也不当成没改**）；别的对话照常。',
+  way_out: '跳过这一条就行（插件会当它"没法核对"，不当成改过、也不当成没改）；别的对话照常。',
 });
 define(['incomplete_fresh_must_not_overwrite_complete_current'], {
   cause: 'platform',
   human: '这次从网页抓回来的那一份不完整，插件没拿它去盖你手上那份完整的。',
   touched: 'kept',
-  way_out: '**你那份完整的原样留着**；想再抓一次就过一会儿再点一次。',
+  way_out: '你那份完整的原样留着；想再抓一次就过一会儿再点一次。',
 });
 
 
+// ④ 插件自己的状态坏了
 define(['content_state_invalid', 'identity_index_migration_required', 'identity_index_schema_unsupported', 'content_baseline_raw_invalid'], {
   cause: 'internal_state',
   human: '插件自己记的那份"本地内容记录"读不成样子。',
@@ -34308,7 +34891,7 @@ define(['rules_revision_conflict'], {
 define(['source_scope_mismatch'], {
   cause: 'internal_state',
   human: '这个资料库记录记的是另一个账号/另一个站点的库。',
-  way_out: '确认你网页上登的是当初那个账号；要是确实换了账号，就在「设置 → 资料库 → 保存位置」里另选一个目录当库（**选新目录不会动老库**）。',
+  way_out: '确认你网页上登的是当初那个账号；要是确实换了账号，就在「设置 → 资料库 → 保存位置」里另选一个目录当库（选新目录不会动老库）。',
 });
 define(['upgrade_mode_mismatch'], {
   cause: 'internal_state',
@@ -34317,6 +34900,8 @@ define(['upgrade_mode_mismatch'], {
 });
 
 
+// ⚠️ 正文冲突那一条链（3.0.109~118）已经整条拿掉；这几个码是它留下的壳，
+//    现在不会再有人走到（保留在表里只是为了让守卫能逐条清点，不是还有活路）。
 define(['content_conflict_not_active', 'content_conflict_choice_stale', 'content_conflict_decision_invalid'], {
   cause: 'internal_state',
   human: '（老版本留下的正文冲突记录，这一条链已经取消了。）',
@@ -34324,6 +34909,7 @@ define(['content_conflict_not_active', 'content_conflict_choice_stale', 'content
 });
 
 
+// ⑤ 要她先点头
 define(['conversation_selection_unresolved'], {
   cause: 'needs_consent',
   human: '这一步没有指定是哪几条对话。',
@@ -34331,13 +34917,13 @@ define(['conversation_selection_unresolved'], {
 });
 define(['extract_entry_required', 'output_preferences_required'], {
   cause: 'needs_consent',
-  human: '还没选"拿出去放在哪儿、用什么格式"。',
+  human: '尚未设置提取输出目录和输出格式。',
   way_out: '在「提取」那一页先挑好这两样，再点「提取」。',
 });
 define(['extraction_canceled'], {
   cause: 'needs_consent',
   human: '这一次提取是你自己按了取消。',
-  way_out: '想接着拿就再点一次「提取」；已经拿出去的那几份留在原地，插件不会去删。',
+  way_out: '如需继续请重新点击「提取」；已导出的文件保留在原位置，不会被删除。',
 });
 define(['full_save_running'], {
   cause: 'needs_consent',
@@ -34367,6 +34953,8 @@ define(['manual_claim_rejected'], {
 
 
 
+/* ── 2026-09-30 第㉗批补齐：第㉑/㉔/㉖ 三批新加的代号当时没补三件套。
+   每条都按她的总规矩写：**一句人话 / 我们动没动 / 一条出路**。 */
 define(['manual_claim_mismatch'], {
   cause: 'needs_consent',
   human: '你交进来的这一份跟附件记录对不上：大小 / 类型 / 内容校验值里有一处不一样。',
@@ -34395,7 +34983,7 @@ define(['redundancy_transport_unavailable'], {
 define(['redundancy_backup_failed'], {
   cause: 'platform',
   human: '这一件从平台文件库没拿回来。',
-  way_out: '下次导出、或点「补齐文件库备份」会再试；一直拿不到就去「管理 → 附件 → 手动补充」自己交回。',
+  way_out: '下次导出或点击「补齐文件库备份」时将重试；若持续失败，可前往「管理 → 附件 → 手动补充」手动导入。',
 });
 define(['folder_not_empty'], {
   cause: 'needs_consent',
@@ -34405,7 +34993,7 @@ define(['folder_not_empty'], {
 define(['upgrade_target_not_empty', 'upgrade_target_is_source', 'upgrade_no_managed_assets'], {
   cause: 'needs_consent',
   human: '要接过来的那个目录不空（或者正好是原来那个老库）。',
-  way_out: '在「选择资料库」那一步换一个**空的**新目录再来一次；**老库一个字节都不会被动**。',
+  way_out: '在「选择资料库」那一步换一个空的新目录再来一次；老库一个字节都不会被动。',
 });
 define(['library_not_migratable'], {
   cause: 'needs_consent',
@@ -34425,16 +35013,17 @@ define(['source_identity_ambiguous', 'source_identity_collision'], {
 define(['legacy_protection_conflict'], {
   cause: 'needs_consent',
   human: '这个老库里已经有一份 3.0 的自命名规则了，插件不敢覆盖它。',
-  way_out: '你那份规则**原样留着**，插件另存了一份备份。照常往下走就行，想用老库的规则再去那一页手动加。',
+  way_out: '你那份规则原样留着，插件另存了一份备份。照常往下走就行，想用老库的规则再去那一页手动加。',
 });
 define(['platform_human_content_conflict', 'human_human_content_conflict', 'content_conflict'], {
   cause: 'needs_consent',
   human: '这一条有两处本地修改撞在一起了，插件不替你决定留哪个。',
   touched: 'kept',
-  way_out: '你改的那一份**一个字都没被改**；把两处改成一处在同一条消息上（或者删掉其中一处），再点一次就过去了。',
+  way_out: '你改的那一份一个字都没被改；把两处改成一处在同一条消息上（或者删掉其中一处），再点一次就过去了。',
 });
 
 
+// ⑥ 环境 / 权限
 define(['file_system_access_unavailable'], {
   cause: 'environment',
   human: '当前页面无法打开本地文件夹选择框。可能是浏览器不支持，或页面环境不符合要求。',
@@ -34443,7 +35032,7 @@ define(['file_system_access_unavailable'], {
 define(['library_permission_denied'], {
   cause: 'environment',
   human: '这个文件夹的读写权限没给插件。',
-  way_out: '去「设置」站那一行点「重新授权」，在弹出来的框里点「允许」；**没授权之前一个字节都没动**。',
+  way_out: '去「设置」站那一行点「重新授权」，在弹出来的框里点「允许」；没授权之前一个字节都没动。',
 });
 define(['library_unavailable'], {
   cause: 'environment',
@@ -34453,7 +35042,7 @@ define(['library_unavailable'], {
 define(['layer_layout_unknown'], {
   cause: 'environment',
   human: '读不到库里现在有哪些目录，所以这次一个都不动。',
-  way_out: '先去「设置」站点一次「重新授权」（或重新选一次同一个库），让插件能列目录；再把这一格保存一次。**没读清楚之前它不会动任何目录。**',
+  way_out: '先去「设置」站点一次「重新授权」（或重新选一次同一个库），让插件能列目录；再把这一格保存一次。没读清楚之前它不会动任何目录。',
 });
 define(['zip_deflate_unsupported'], {
   cause: 'environment',
@@ -34467,9 +35056,11 @@ define(['host_not_supported', 'document_unavailable'], {
 });
 
 
+// ⑦ 平台那边
 define(
   [
     
+    // 对话清单 / 账本抓取
     'inventory_endpoint_unavailable', 'inventory_shape_invalid', 'inventory_pagination_unstable',
     'inventory_pagination_safety_limit', 'archive_inventory_fetch_failed', 'endpoint_failure',
     'network_error', 'api_error', 'http_error', 'json_invalid', 'fragments_json_invalid',
@@ -34490,9 +35081,11 @@ define(
   { cause: 'platform' }
 );
 
+// ⑧ 内部断言（本来不该发生）
 define(
   [
     
+    // 适配器契约：平台适配器没按约定把该有的东西做出来
     'adapter_missing', 'adapter_id_missing', 'adapter_version_missing', 'adapter_capabilities_missing',
     'adapter_matches_missing', 'adapter_session_missing', 'adapter_source_scope_missing',
     'adapter_account_file_library_missing', 'adapter_account_file_download_missing',
@@ -34501,17 +35094,23 @@ define(
     'conversation_fetch_invalid', 'inventory_invalid',
     'source_scope_key_missing', 'source_scope_missing', 'source_scope_platform_missing', 'source_scope_platform_mismatch',
     
+    // 其它接线
     'batch_size_too_small_for_manifest', 'commit_requires_applier', 'upgrade_mode_required',
     'identity_migration_test_stop', 'conversation_uid_collision', 'failed',
     
     
     
+    // ⚠️ 2026-10-01：把 `recoverable` 从这里删掉 —— 它原来只来自附件页那颗「去保存页处理 N 项」的
+    //    `reason:'recoverable'`，那颗按钮按她 §O7（管理里不出现跳转）撤掉之后，源码里就没有这个标签了。
+    //   是 `ERRREP-027`（"表里不许留源码已经没有的死条目"）当场抓出来的 —— 那条守卫就是为了这个。
   ],
   { cause: 'internal_assert' }
 );
 
 
 
+// 兜底码：真错的那一个没带码时用的"没认出"标签。它们本身不解释原因，
+// 所以话只能说成"没认出这是哪一种"—— **但三样照样齐全**（不许因为不知道就少给一样）。
 define(['task_failed', 'full_save_failed', 'refresh_failed', 'shelf_rebuild_failed', 'attachment_repair_failed', 'attachment_access_error', 'cache_control_merge'], {
   cause: 'internal_assert',
   human: '这一步没做成，而且插件没能认出这具体是哪一种情况。',
@@ -34522,6 +35121,10 @@ define(['task_failed', 'full_save_failed', 'refresh_failed', 'shelf_rebuild_fail
 
 
 
+// ── 「不是错」的清单 ────────────────────────────────────────────────
+// 这些也是源码里的代号，但它们是**分支标签 / 决策结果**（"没变""重复""已是最新"…），
+// 不是失败，不该走到上面那一套话术里。放在这里是为了让守卫能分清
+// —— **新加一个代号就必须做一次决定**：要么进逐条表（补三件套），要么进这张清单（说明它不是错）。
 const NOT_AN_ERROR = Object.freeze(new Set([
   'ok', 'unchanged', 'verified', 'start', 'forced', 'open', 'duplicate', 'previous_session',
   'new_conversation', 'already_adopted', 'already_converged', 'already_installed',
@@ -34531,22 +35134,26 @@ const NOT_AN_ERROR = Object.freeze(new Set([
   'source_state_changed', 'stable_conversation_id_missing', 'title_changed_without_path_change',
   'title_or_leaf_path_drift',
   
+  // 扫描器的误报：`metadata` 其实是 `stage:` 那一格的值，不是码。
   'metadata',
   
 
+  /* 2026-09-30：`abandoned` 是**冗余副账补齐计划里的"跳过原因"**（她在这一件上确认过放弃），
+     不是失败 —— 跳过它正是对的（冻结 §E2：已放弃的不许自动挂回对话）。 */
   'abandoned',
 ]));
 
 
+// 「下一步她得点哪儿」的那几种：不是失败，是**当前状态**，但话要说到位。
 define(['takeover_needed', 'upgrade_needed', 'layout_upgrade_required_instead', 'numbered_v1_layout_requires_upgrade', 'meta_relocation_required'], {
   cause: 'needs_consent',
   human: '这个库的目录还是老样子，得先搬一次才能按新规矩用。',
-  way_out: '在「选择资料库」那一步点一次它给出的那一颗（搬之前会先念"要动哪几个目录"）；**不点就一个字节都不动**。',
+  way_out: '在「选择资料库」那一步点一次它给出的那一颗（搬之前会先念"要动哪几个目录"）；不点就一个字节都不动。',
 });
 define(['no_ledger_detected', 'not_a_plugin_library', 'invalid_or_foreign_manifest', 'reserved_namespace_without_valid_manifest'], {
   cause: 'needs_consent',
   human: '这个目录看起来不是插件建的库（或者它的记号认不出）。',
-  way_out: '插件**一个字节都不会动它**。想拿它当库，就在「选择资料库」里另选一个空目录；要在旁边用，把它的东西复制过去就行。',
+  way_out: '插件一个字节都不会动它。想拿它当库，就在「选择资料库」里另选一个空目录；要在旁边用，把它的东西复制过去就行。',
 });
 define(['unmanaged_files_preserved', 'legacy_paths_without_recognized_records_preserved', 'legacy_evidence_detected'], {
   cause: 'needs_consent',
@@ -34555,6 +35162,7 @@ define(['unmanaged_files_preserved', 'legacy_paths_without_recognized_records_pr
 });
 
 
+// ── 出口 ───────────────────────────────────────────────────────────
 function codeOf(error) {
   const value = error?.code ?? error?.error_code ?? null;
   if (value === null || value === undefined || value === '') return null;
@@ -34563,6 +35171,8 @@ function codeOf(error) {
 
 
 
+// 从错误里挑出"给日志用"的那一条附注（**只做附注，不当标题**）。
+// 尽量给具体位置：她改的那一份错在第几行（`error.line`）比一句英文有用得多。
 function technicalNote(error) {
   if (!error) return '';
   const parts = [];
@@ -34578,6 +35188,7 @@ function isKnownErrorCode(code) {
 }
 
 
+// 一个码 → 三件套。表里没有的码走 `internal_assert` 的兜底（仍然是三样齐全）。
 function explain(code) {
   const key = code ? String(code) : null;
   const entry = key ? ERROR_TABLE[key] : null;
@@ -34595,12 +35206,15 @@ function explain(code) {
 }
 
 
+// 给她看的那一整句：**人话 → 动没动 → 出路**，技术细节只做最后一句附注。
 function describeError(error, { actionLabel = '' } = {}) {
   const code = codeOf(error);
   const explained = explain(error?.rollback?.ok === true ? 'shortcut_write_rolled_back' : code);
   const head = actionLabel ? `${actionLabel}没做成：` : '';
   
   
+  // 「哪一行」属于人话的一部分（她回去要照着改的），所以提到人话最前面；
+  // 不是数字就不提 —— **不许编一个行号**。
   const line = Number.isFinite(error?.line) && error.line > 0 ? Number(error.line) : null;
   const human = line ? `第 ${line} 行：${explained.human}` : explained.human;
   const isPending=Boolean(error?.recovery_state || error?.recovery_results || String(code||'').startsWith('pending_'));
@@ -34636,6 +35250,7 @@ function describeError(error, { actionLabel = '' } = {}) {
 }
 
 
+// 一个更好一点的默认：界面里那些 `error.message` 的地方都该用它。
 function friendlyError(error) {
   if (!error) return '操作没有完成。';
   if (error.name === 'AbortError' || error.code === 'user_cancelled') return '';
@@ -35044,24 +35659,24 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// phase-budget.js — 「这一段的预算」什么时候**开始算**（2026-09-19 修审计 F22，P1）
+//
+// 审计的现场：`fullSave` 一开始就**连着**把两段的预算都造出来（对话段 + 附件段），
+//   而工厂在造的那一刻就 `Date.now()` 并算好 deadline。于是：
+//   **先跑对话花掉的时间，会吃掉还没开始的附件那一段的时间。**
+//   如果附件预算是 15 分钟、对话先跑了 20 分钟 —— 进附件那一段时，它的 deadline 早就过去了，
+//   那一整段会被判"没时间了"，她看到的就是"附件一个都没做"（而界面还写着两段各自有预算）。
+//
+// 她的意图（界面上一贯的说法）：**两段各自独立**。所以修法只有一个方向：
+//   **这一段的钟，等这一段真正开始领活的时候才起。**
+//   没开始领活之前，它既没开始、也不会过期。
+//
+// 「暂停 / 继续」的语义（审计要求"需定义"，这里定下来）：
+//   · 一段的钟只在**本次运行**内有效；暂停会把这一趟结束掉，
+//     继续时是**新的一趟**，那一段**重新起算**（不是接着扣旧钟）。
+//   · 理由：她按暂停就是"我现在不做了"，让她回来时还欠着上一趟的时间是不合理的；
+//     而且 `last_sync.budget_observations` 里记着 `armed_at`，哪一段什么时候起算的一目了然。
+//   · `pause_requested` 一旦置位，**任何一段都不再领新活**（老行为不变）。
 
 const { emptyBudgetModel, observeCost, estimateNext, shouldClaimNext } = require('./task-budget');
 const { PROCESS, STOP } = require('./work-decision');
@@ -35077,7 +35692,7 @@ function createPhaseBudget({
   let model = emptyBudgetModel();
   const activeStarts = new Map();
   let stopReason = null;
-  let armedAt = null;                       
+  let armedAt = null;                       // ← 这一段"什么时候开始算"（第一次领活的那一刻）
   const deadline = () => (maxMs && armedAt != null ? armedAt + maxMs : null);
 
   const progress = async (event = {}) => {
@@ -35093,7 +35708,7 @@ function createPhaseBudget({
   };
   const claim = (kind, subtype, defaultEstimate) => {
     if (pauseSignal?.requested) { stopReason = 'pause_requested'; return STOP('pause_requested'); }
-    
+    // 这一段第一次要领活 → **现在才开始算**（这是 F22 的那一刀）
     if (armedAt == null) armedAt = now();
     const softDeadline = deadline();
     if (!softDeadline) return PROCESS;
@@ -35107,7 +35722,7 @@ function createPhaseBudget({
     claim,
     get observations() { return model.observations; },
     get stop_reason() { return stopReason; },
-    
+    // 报数用：这一段什么时候开始算的、算到什么时候（没开始算就是 null —— 不许编一个时间）
     get armed_at() { return armedAt == null ? null : new Date(armedAt).toISOString(); },
     get soft_deadline() { const value = deadline(); return value == null ? null : new Date(value).toISOString(); },
     get max_ms() { return maxMs; },
@@ -35124,21 +35739,21 @@ module.exports = { createPhaseBudget };
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// picker-queue.js — 「点在跑的时候，再点一次会怎样」（2026-09-17 她要的三件小事里的一件）
+//
+// 她的原话：「快速导出能排队（存完接着点，不用等）」。
+// 以前的真实行为（源码级）：`saveSelectedLocally` / `beginExtraction` 开头都是
+//   `if(busy…) return;` —— **正在跑的时候再点一下，等于没点**（页面上什么都不说）。
+//   她会以为按钮坏了，只能干等这一趟跑完再点第二次。
+//
+// 这个模块只管"排队"这件纯逻辑（能单测）；真正"跑"还是界面那边调保存/提取那两个函数。
+// 三条规矩：
+//   ① 点一次排一个，**排的是"点的时候选中的那几条"**（不是跑的时候现在的选中 —— 存完会取消勾选）；
+//   ② 同一批（同样的活 + 同样几条）不该排两次 → 报 `duplicate`，让界面说人话；
+//   ③ 排满了要**明确拒绝**，不许悄悄丢掉（她的规矩：跳过必须说出来）。
+//
+// 另外这里还放了"存完该取消谁的勾选"那件纯逻辑（见 `idsToDeselectAfterSave`）：
+//   她要的是"存完自动取消勾选"，但**不许把没存上的也取消掉**（那等于替她说"都好了"）。
 
 const DEFAULT_LIMIT = 8;
 
@@ -35146,11 +35761,11 @@ function normalizeIds(ids) {
   return [...new Set((Array.isArray(ids) ? ids : []).map((value) => String(value == null ? '' : value).trim()).filter(Boolean))];
 }
 
-
-
-
-
-
+// 「这次的执行条件」的稳定签名（2026-09-19 修审计 F21 补的一半）。
+//   审计 P37：排队只存了 kind／ids，**格式 / 附件 / 资料库 / 输出位置都没存** ——
+//   于是"排队之后她又改了输出方式"，那一趟会跑到**她没确认过的位置**。
+//   现在把执行条件一起锁进 job；去重也按整件事判（同样的活 + 同样几条 + 同样拿法才算重复）。
+//   ⚠️ 签名的键要**排序**：同一份条件换个键顺序不该被当成两件事。
 function optionsSignature(value) {
   if (value == null) return '';
   const seen = new Set();
@@ -35172,7 +35787,7 @@ function optionsSignature(value) {
 }
 
 function jobKey(kind, ids, options = null) {
-  
+  // 同一批对话，顺序不同也算同一批；执行条件不同则是另一件事
   const base = `${String(kind || '')}:${normalizeIds(ids).sort().join(',')}`;
   const signature = optionsSignature(options);
   return signature ? `${base}#${signature}` : base;
@@ -35201,11 +35816,11 @@ function createPickerQueue({ limit = DEFAULT_LIMIT } = {}) {
   };
 }
 
-
-
-
-
-
+// 「这一趟存完之后，账本说这几条到底存上没有」
+//   `picked`  = 点的时候交出去的那几个标识（本地 uid 或原生 id）
+//   `results` = 保存那条链回来的一行行结果（`{conversation_uid, conversation_id, action}`）
+// 判据：**只有真成功的才取消勾选**；失败 / 跳过 / 需要她确认 / 账本里压根没这一行的，
+//   一律留着选中 —— 宁可多留一次勾选，也不许替她说"这条好了"。
 const NOT_SAVED_ACTIONS = new Set(['failed', 'skipped', 'deferred-attention']);
 const SAVED_ACTIONS = new Set(['fetched','relocate_assets','metadata_only','content_reconciled','assets_only','none']);
 
@@ -35221,13 +35836,13 @@ function mergeSelectionSaveResults({selected=[],previous=[],current=[]}={}) {
   return [...rows.values()];
 }
 
-
-
-
-
-
-
-
+// ⚠️⚠️ 从 `appController.fullSave` 的返回值里把"逐条结果"挖出来（2026-09-17 她第一次点就撞上的坑）。
+//   那个返回值**没有顶层 `results`**：逐条结果在 `sync.results`（`sync` 就是对话线那一段的返回值）
+//   和 `conversation_sync.results` 里（见 `runtime/app-controller.js` 里 `fullSave` 的 return）。
+//   我第一版写成 `result.results` → 永远拿到空数组 → 判据把每一条都当成"没有结果行" →
+//   **一条都不取消勾选**，还会谎报"有 N 条没存上"。
+//   纯函数单测抓不到这种错（测试直接喂了 results），只有真机的"点一下"能抓到 ——
+//   所以把这段抽取也放进这个被测试钉住的模块里，而不是散在界面文件里。
 const FULL_SAVE_RESULT_PATHS = [
   (result) => result?.selection_results,
   (result) => result?.sync?.results,
@@ -35263,8 +35878,8 @@ function idsToDeselectAfterSave({ picked = [], results = [] } = {}) {
   return { deselect, keep };
 }
 
-
-
+// 取消勾选要按**列表行的键**来取消（选中的键是 `catalog_ref || uid || 原生 id`，
+//   而保存那一段交出去的是 `uid || 原生 id` —— 两个不一定相等，得映射一次）。
 function pickerKeysToDeselect({ rows = [], deselect = [] } = {}) {
   const wanted = new Set(normalizeIds(deselect));
   const out = [];
@@ -35297,7 +35912,7 @@ module.exports = {
 
 'use strict';
 
-
+// 错的话术只有一处（见 runtime/error-report.js 的模块头）：人话 / 你的东西动没动 / 一条出路。
 const errorReport = require('./error-report');
 const { inspectLibraryHandle } = require('../library/browser-library');
 const { migrateIdentityIndexOnIo } = require('../identity/index-migration');
@@ -35313,15 +35928,15 @@ const {
   normalizeInventoryResult,
 } = require('../adapters/platform-contract');
 
-
-
-
-
+// 03_PDF 那一层（2026-09-16 从 2.9.85 搬进来）：有浏览器环境就造真渲染器，没有就返回 null。
+//   为什么不直接在模块顶层造：测试/Node 里没有 document/Image，
+//   而"没有渲染器就跳过 PDF、不阻塞正文"本来就是 2.9.85 的语义（publisher 里也有兜底）。
+//   真机上 document 一定在，所以**她的库会真的产出 PDF**。
 function defaultPdfRendererForThisEnvironment() {
   if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
   try {
-    
-    
+    // ⚠️ 必须过 `renderFunctionFromFactory`：移植进来的工厂返回的是**对象**，
+    //   直接传出去会被 `pdfRenderDecision` 判成 `no-renderer` → 一页 PDF 都不渲（2026-09-18 查实的头号缺陷）。
     const { renderFunctionFromFactory } = require('../pdf/render-pdf-view');
     return renderFunctionFromFactory(createPdfRenderer);
   } catch (error) {
@@ -35496,13 +36111,13 @@ async function runPlatformNormalSyncOnHandle({
     pdfRenderer: pdfRenderer === undefined ? defaultPdfRendererForThisEnvironment() : pdfRenderer,
   });
 
-  
-  
-  
-  
-  
-  
-  
+  // 对话线的**第二段：安家**（2026-09-17 她拍的架构）——
+  //   「对话线那个项目是在对话线里面的。他去管哪些东西去读那个原始，哪些东西是在项目里面给他安到项目里面去。」
+  //   读 `00_原始` 认项目 id → 名字在网页项目快照里查 → 把四层复制进 `10_项目/<项目名>/` + 账本记上归属。
+  //   为什么必须排在**调度层之前**：项目视图那份货架的位置（`10_项目/<项目名>/04_附件/<对话>/`）
+  //   是从账本里的项目归属推出来的 —— 先安家，货架才知道该铺进哪个项目。
+  //   为什么只处理"这一趟真动过"的：她真机原始 619MB，每趟都读一遍是不可能接受的；
+  //   已经看过、原始文件也没变过的（见 `project_scan`）在这里会被 stat 挡掉，一个字节都不读。
   try {
     const placeableUids = [...new Set((result?.results || [])
       .filter((row) => row?.conversation_uid
@@ -35510,24 +36125,24 @@ async function runPlatformNormalSyncOnHandle({
       .map((row) => String(row.conversation_uid)))];
     if (placeableUids.length) {
       const { placeConversationsIntoProjects } = require('../conversation/project-placement');
-      
-      
-      
-      
-      
-      
-      
+      // ⚠️ 2026-09-19 修审计 F17（P26）：**项目名的来源不能指望她先去打开快选面板**。
+      //   项目视图那一层（`10_项目/<项目名>/…`）只认名字，而名字唯一的来源是那份快照 ——
+      //   以前只有"打开快选面板"这条 UI 路会去写它；她要是先做"完整导出"，
+      //   库里就只有原始里的项目 id、查不到名字 → **一条项目视图都不铺**（而且不说明为什么）。
+      //   验收原话：「全量保存不依赖用户先打开某个筛选面板；未识别名称应显示原因，不默默缺视图。」
+      //   所以在这个**所有保存入口共用的漏斗**里问一次网页的项目清单（一次请求，不是每条对话一次）；
+      //   问不到也不许影响保存 —— 如实喊出来，让"项目名查不到"这件事有出处。
       let projectNamesWrite = null;
       try {
-        
-        
-        
-        
-        
-        
-        
-        
-        
+        // ⚠️⚠️ 2026-09-19（**GPT 独立复核抓到的真错，我复核确认了**）：这里原来写的是
+        //   `adapter.listProjects(...)` —— 可 ChatGPT 那个 adapter 对外叫 **`fetchProjects`**
+        //   （`adapters/chatgpt.js` 的导出清单里只有 `fetchProjects`，没有 `listProjects`）。
+        //   于是 `typeof adapter.listProjects === 'function'` **永远是 false** →
+        //   这条"保存链自己去拿项目名"的线**从来没接通过**（只会记一句"平台不支持"）→
+        //   一个字的项目名都不会写进快照；快照里没名字的库，项目视图整层铺不出来。
+        //   修法：走**同一个现成的包装**（`quick/candidate-source.js` 的 `listProjects` ——
+        //   它就是调 `adapter.fetchProjects` 的那一处）。**平台方法名只有那一处知道**，
+        //   所以这里不再自己拼调用；将来平台改名也只改那一处。
         const { createQuickCandidateSource } = require('../quick/candidate-source');
         const projectSource = createQuickCandidateSource({
           adapter,
@@ -35545,18 +36160,18 @@ async function runPlatformNormalSyncOnHandle({
         projectNamesWrite = { written: false, count: 0, reason: 'list-projects-failed', message: errorReport.friendlyError(error) };
         await onProgress({ phase: 'project-names-unavailable', message: `这次没问到网页的项目清单（${projectNamesWrite.message}）：项目视图可能查不到项目名，原因会在下面如实报出来。` });
       }
-      
-      
-      
-      
-      
+      // ①「网页上项目改名了 → 本地那个文件夹跟着改」（她 2026-09-19 亲口：**跟文件名改名同一套逻辑**：
+      //   本地改过的不动、网页改了就跟）。必须在**安家之前**做：安家是按项目名算路径的，
+      //   先改名，安家这一趟算出来的就是新名字下的路径（否则会一边建新名字、一边留旧名字）。
+      //   ⚠️ 规矩跟文件线改名一条都不放松：先复制 → 回读核对 → **账本落盘** → 才删旧；
+      //   目标那一格已经有东西就**一个字不动**；单条失败不拖垮别的、还能接着搬。
       let projectRenames = null;
       try {
         const { projectRenamesFrom, planProjectRename, applyProjectRename } = require('../library/project-rename');
         const { projectRenameFor, recordProjectRename, projectRenameDecision } = require('../library/rename-map');
         const { projectNamesFor } = require('../library/quick-snapshot');
         const nameBook = await projectNamesFor({ io: inspected.io, sourceScope: adapterContext?.source_scope || null });
-        
+        // 先把"项目名那本账"读出来（判据要同步调用，所以先读好）
         const projectRenameRecords = new Map();
         for (const entry of Object.values(result.index?.conversations || {})) {
           for (const member of Array.isArray(entry?.project_memberships) ? entry.project_memberships : []) {
@@ -35587,7 +36202,7 @@ async function runPlatformNormalSyncOnHandle({
           const applied = [];
           for (const candidate of candidates) {
             if (candidate.reason === 'local-override-kept') {
-              
+              // 本地改过的名**不许被网页名覆盖**（跟对话标题同一条规矩）：只把"网页现在叫什么"记下来
               await recordProjectRename({ io: inspected.io, projectId: candidate.project_id, remoteName: candidate.remote_name, localName: candidate.from, now });
               applied.push({ ...candidate, applied: false });
               continue;
@@ -35608,7 +36223,7 @@ async function runPlatformNormalSyncOnHandle({
           const renamedOnes = applied.filter((item) => item.applied);
           const keptLocal = applied.filter((item) => item.reason === 'local-override-kept');
           const problems = applied.filter((item) => !item.applied && item.reason === 'remote-rename');
-          
+          // **说出来**（她 2026-09-19：这笔改名以前只写在结果对象里 = 有入没有出）
           if (renamedOnes.length || keptLocal.length || problems.length) {
             const parts = [];
             if (renamedOnes.length) parts.push(`网页上改了名的项目，本地跟着改了 ${renamedOnes.length} 个（搬了 ${renamedOnes.reduce((sum, item) => sum + Number(item.moved || 0), 0)} 个文件）：${renamedOnes.map((item) => `${item.from} → ${item.to}`).slice(0, 3).join('、')}${renamedOnes.length > 3 ? ' 等' : ''}`);
@@ -35627,12 +36242,12 @@ async function runPlatformNormalSyncOnHandle({
         conversationUids: placeableUids,
         now,
         onProgress,
-        
-        
+        // 「项目里那份必须跟着更新」（她 2026-09-17 拍板）：这一趟真动过的对话，家里那份要是比顶层老，
+        //   就跟着换衣服。判据在 `decideRefresh`（只看"谁更新"，不看谁更大 —— 理由写在那儿）。
         refreshExisting: true,
       });
       result.project_placement = { ...placement, project_names: projectNamesWrite };
-      
+      // ⚠️ 「查不到名字」不许只躺在结果里：它意味着**项目视图整层缺着**，必须喊出来（审计 F17 的验收）。
       const unknownNames = (placement?.skipped || []).filter((item) => item.reason === 'project-name-unknown');
       if (unknownNames.length) {
         await onProgress({
@@ -35649,11 +36264,11 @@ async function runPlatformNormalSyncOnHandle({
     await onProgress({ phase: 'project-placement-failed', message: `项目归属没做完（对话已经保存好了）：${errorReport.friendlyError(error)}` });
   }
 
-  
-  
-  
-  
-  
+  // 调度层（2026-09-16 三条线分家）：对话线跑完之后，由它来铺**这一批**的附件视图。
+  //   为什么放在这里：**所有保存入口都经过这个函数**（完整保存 / 保存到本地 N 个 / 强制刷新 / 附件补齐），
+  //   一处就全覆盖，不会漏。挂在各个调用点上迟早漏一个 —— 漏了就是"存完没有货架"。
+  //   它在对话线**之后**跑、而且**永不抛**（失败只喊出来），所以对话线**不依赖**它 ——
+  //   "把附件线整个拆掉，对话线还能不能自己跑完并敢说'我完整了'"，答案是能。
   try {
     const touchedUids = [...new Set((result?.results || []).map((row) => row?.conversation_uid).filter(Boolean))].map(String);
     if (touchedUids.length) {
@@ -35661,17 +36276,17 @@ async function runPlatformNormalSyncOnHandle({
       if (registryForViews) {
         const { dispatchViewsForConversations } = require('../library/view-dispatcher');
         const indexForViews = await readJsonOptional(inspected.io, CURRENT_INDEX_PATH);
-        
-        
+        // 她**重新保存**这条对话 = 她又要这个货架了（裁定一那边"她删过"的标记到此作废），
+        //   否则她删过一次之后，那个货架就永远回不来了 —— 那才是真正的死结。
         const { clearAttachmentViewDetachment, reattachConversationAttachments } = require('../assets/attachment-detach');
         let detachmentCleared = 0;
         let relationsRestored = 0;
         for (const uid of touchedUids) {
           const entry = indexForViews?.conversations?.[uid] || null;
-          
-          
-          
-          
+          // ⚠️ 2026-09-19 修审计 F05：**光清那个标记不等于"关系回来了"**。
+          //   标记只表示"别再自动铺货架"；真正的绑定在关系账本里，之前是 `recycled`（理由 shelf-folder-deleted）。
+          //   她这次**主动重存**这条对话 = "我又要了" → 把因**这个理由**回收的关系复活
+          //   （她手动删掉的那些理由不同，**不复活** —— 审计验收明确要求）。
           const reattached = reattachConversationAttachments({ registry: registryForViews, conversationUid: uid, now });
           relationsRestored += reattached.restored_count;
           if (entry && clearAttachmentViewDetachment(entry)) detachmentCleared += 1;
@@ -35679,9 +36294,9 @@ async function runPlatformNormalSyncOnHandle({
         if (relationsRestored) await writeJsonVerified(inspected.io, ATTACHMENT_REGISTRY_PATH, registryForViews);
         if (detachmentCleared || relationsRestored) {
           await saveIndex(inspected.io, indexForViews, now);
-          
-          
-          
+          // ⚠️ 这一步是 F05 的另一半：**把刚清干净的那份 index 交给后面**。
+          //   不这么干，下面更靠后的 `saveIndex(inspected.io, result.index)` 会拿**同步时读的旧对象**再写一遍
+          //   → 标记被写回来（审计原话："随后又用旧的 `result.index` 落盘，把标记写回"）。
           result.index = indexForViews;
           await onProgress({
             phase: 'attachment-detach-cleared',
@@ -35753,8 +36368,8 @@ module.exports = {
   adapterAttachmentTransport,
   observeRemoteLifecycle,
   runPlatformNormalSyncOnHandle,
-  
-  
+  // 给测试用的口子：证明"有 DOM 的环境里这条链拿到的确实是**渲染函数**"
+  // （2026-09-18 头号缺陷的回归；以前这里返回的是工厂给的对象 → 整层不渲）
   defaultPdfRendererForThisEnvironment,
 };
 })(module, module.exports, require);
@@ -35766,24 +36381,24 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
+// session-id.js — 「本次会话」的纪年（每次页面加载生成一个）
+//
+// 为什么需要它（真机断电事故 2026-09-12）：
+//   断电重启后，上一次会话留下的 running 任务**明明进程已经死了**，但状态文件里还写着"正在运行"。
+//   靠时间阈值判（现有 6 小时）不够：头 6 小时面板会一直显示"正在运行"。
+//   而"不是本会话写下的任务"这个信号是**确定的**——上一次会话的进程必然已经不存在。
+//
+// 用途：任务落盘时写上 session_id；启动对账时，凡 session_id 不是本会话的 running 一律判中断。
+// 本模块不依赖任何东西（谁都能安全 require）。
 
 const SESSION_ID = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 function currentSessionId() { return SESSION_ID; }
 
-
+// 任务是否来自"上一次会话"（是 → 进程一定已经死了）
 function isFromPreviousSession(task, currentId = SESSION_ID) {
   const taskSession = String(task?.session_id || '');
-  if (!taskSession) return false;          
+  if (!taskSession) return false;          // 老数据没写 session_id：不能凭这个判死，交给时间阈值
   return taskSession !== String(currentId || '');
 }
 
@@ -35942,6 +36557,7 @@ function deriveSystemTruth(snapshot = {}) {
       source_refresh_conversations: n(attachment.source_refresh_conversations),
       incomplete_conversations: n(attachment.incomplete_conversations),
       
+      // 三视角原样透传给界面（不在这一层做加减，避免又被合并成一个数字）
       views: attachment.views || null,
     },
     storage: {
@@ -35951,6 +36567,8 @@ function deriveSystemTruth(snapshot = {}) {
     },
     
     
+    // 状态文件（账本/台账/快照）被写坏的如实记录：断电事故里台账被写成全 0，
+    // 面板原来只会"数字变 0"却不说原因 —— 这条要一路透传到面板上。
     state_files: {
       warnings: Array.isArray(snapshot.state_warnings) ? snapshot.state_warnings : [],
     },
@@ -35981,6 +36599,9 @@ function deriveConditions(truth = {}) {
     
     
     
+    // 断电/崩溃可能把状态文件写成全 0：这条要在面板上明确说出来（原来只会静默变成 0）
+    // ⚠️ 2026-10-01（她定的三件套）：光说"坏了"不算闭环 —— **出路那一段要跟着说出来**
+    //   （`way_out` 由 `runtime/error-report.js` 一处给；这里只负责把它接上）。
     StateFilesHealthy: condition(stateFilesHealthy, stateFilesHealthy ? 'all_state_files_readable' : 'state_file_corrupt', stateFilesHealthy ? '资料库记录和附件记录都能正常读取' : [...stateWarnings.map((w) => w.message || `${w.label || '状态文件'}损坏`), ...new Set(stateWarnings.map((w) => w.way_out).filter(Boolean))].join('；')),
     BackgroundTaskRunning: condition(false, 'no_active_task', '当前没有运行中的后台任务'),
     NeedsAttention: condition(needsAttention, needsAttention ? 'one_or_more_conditions_need_attention' : 'healthy', needsAttention ? '有不影响当前操作的待处理项' : '当前没有需要关注的项目'),
@@ -36016,6 +36637,8 @@ function normalizeTaskStatus(task = null) {
 
 
 
+// G2 修复：陈旧任务认领（治"崩溃后永远显示正在运行"）。
+// 任务的中文名：判成"中断"时要用它说话，**不许沿用当初那句"正在进行…"**（真机 2026-09-15 的矛盾横幅）。
 const TASK_LABELS = {
   'full-save': '完整保存',
   'attachment-repair': '附件补齐',
@@ -36028,6 +36651,10 @@ const TASK_LABELS = {
 
 
 
+// 任务中途崩溃/浏览器被杀后，background-task-status 停在 running/queued 且无人收尾；
+// 下次启动/打开时，若 running/queued 任务的 updated_at 距今超过 staleAfterMs
+// （且调用方确认它不是当前会话的活任务），重判为 interrupted（上次运行中断，终端态），
+// UI 不再把它当"正在运行"显示。
 function reconcileStaleTask(task = null, { nowMs = Date.now(), staleAfterMs = 6 * 3600_000, activeTaskId = null, currentSessionId = DEFAULT_SESSION_ID } = {}) {
   const normalized = normalizeTaskStatus(task);
   if (!normalized) return null;
@@ -36035,6 +36662,8 @@ function reconcileStaleTask(task = null, { nowMs = Date.now(), staleAfterMs = 6 
   if (activeTaskId && String(normalized.task_id || '') === String(activeTaskId)) return normalized;
   
   
+  // 跨会话：不是本会话写下的任务 → 上一次会话的进程必然已经死了，**不必等时间阈值**
+  // （断电重启后头 6 小时原来会一直显示"正在运行"，就是这个缺口）
   if (isFromPreviousSession(normalized, currentSessionId)) {
     return {
       ...normalized,
@@ -36051,6 +36680,9 @@ function reconcileStaleTask(task = null, { nowMs = Date.now(), staleAfterMs = 6 
   
   
   
+  // 判成"中断"之后，**不许再把当初那句"正在进行…"当标题留着**——
+  // 真机 2026-09-15 用户看到的横幅自相矛盾：标题"正在进行 File Library 对账"、
+  // 下面又叫"上次运行被中断"。判中断就把话改成"上次没跑完"。
   const stuckLabel = (normalized.user_message && !/^正在/.test(String(normalized.user_message)))
     ? String(normalized.user_message)
     : (TASK_LABELS[String(normalized.task || '')] || '上次的任务');
@@ -36098,6 +36730,8 @@ function contextLabel(context = {}) {
 
 
 
+  /* 她 2026-09-30（UI 七条第 ① 条）：那两张封面（选择导出 / 完整导出）**拆掉了** ——
+     ⚠️ 原来那套 `mode`（'quick' / 'full'）**没有了** —— 别再按它判，界面传的是 `station` + `selecting`。 */
   if (context.selecting === true) return '选择导出';
   if (context.station === 'export') return '导出';
   if (context.station === 'extract') return '提取';
@@ -36107,6 +36741,12 @@ function contextLabel(context = {}) {
 }
 
 function attachmentMeta(a = {}) {
+  
+
+
+
+  /* ⚠️ 2026-10-01（§0① 灰字边界 · 她这一轮亲拍）：**「现有对话当前没有引用附件」这句说明不再摆表层**
+     ⚠️ 这一条不是"把话删了"：同一句在详情层里照旧问得到（一处判据、两处念，判据就在下面这一个函数里）。 */
   /* ⚠️ 2026-10-06（用户原话：「查看详情要常驻这么多乱七八糟的东西…附件里面都有了，
      查看详情就不用常驻这些东西了」）：
      状态栏原来常驻一句「现有对话共引用 N 个唯一附件 · 已保存到本地 M 个 · 已全部保存」。
@@ -36115,6 +36755,10 @@ function attachmentMeta(a = {}) {
   return '';
 }
 
+
+
+/* 「查看详情」那一层问的同一件事（**判据与 `attachmentMeta` 完全一样**）：
+   没有引用时说清"没有引用"（那句话原来在表层，现在收进这一层）；有引用就照实念数字。 */
 function attachmentMetaDetail(a = {}) {
   if (!n(a.total_assets)) return '现有对话当前没有引用附件';
   const total=n(a.total_assets), verified=n(a.verified_local_assets), missing=n(a.missing_local_assets);
@@ -36151,6 +36795,8 @@ function projectStatusBar({ context = {}, truth = {}, conditions = {}, task = nu
     
 
 
+    /* ⚠️ 2026-10-01 真机：她点了暂停、停稳之后，停靠条只给「查看详情」，进度圈那时也已经被收掉 ——
+       现在按任务类型给一颗真的继续：接着做 = 再跑一趟（没做完的继续顺延、已提交的不重做）。 */
     const resumable = normalizedTask.task === 'attachment-repair' ? { action:'resume_attachment_repair', label:'继续补齐' }
       : normalizedTask.task === 'full-save' ? { action:'resume_full_save', label:'继续保存' } : null;
     return { state:'paused', kicker:` · 已暂停`, main:normalizedTask.user_message || '任务已暂停',
@@ -36164,6 +36810,7 @@ function projectStatusBar({ context = {}, truth = {}, conditions = {}, task = nu
   }
   if (normalizedTask?.state === 'interrupted') {
     
+    // G2：崩溃/被杀遗留的任务，明确告诉用户"上次没完成"，不假装还在运行
     return { state:'attention', kicker:` · 上次未完成`, main:normalizedTask.user_message || '上次任务在完成前被中断', meta:String(normalizedTask.reason || '可以重新运行；已完成的部分不会丢失。'), action:'details', action_label:'查看详情' };
   }
   if (normalizedTask?.state === 'failed' && normalizedTask.blocking) {
@@ -36184,6 +36831,8 @@ function projectStatusBar({ context = {}, truth = {}, conditions = {}, task = nu
 
   
   
+  // 不知道就说不知道：快照还没读到时**绝不许显示"0 个本地对话"**
+  // （用户 2026-09-15：一进来就是 0，等一阵才有——这最恶心，而且是在骗她）。
   const countsText = countsKnown ? n(c.total) : '…';
   const currentTerminal = terminalTaskPresentation(normalizedTask, label);
   if (currentTerminal) return currentTerminal;
@@ -36194,6 +36843,9 @@ function projectStatusBar({ context = {}, truth = {}, conditions = {}, task = nu
     
     
     
+    // 状态文件被写坏（断电/崩溃）时要**直接把这句话说出来**——
+    // 不能只给一句笼统的"有非阻塞项目需要关注"，否则用户完全不知道发生了什么、
+    // 也不知道该去重新对账。这是真机事故（2026-09-12）里最刺眼的一点。
     const stateWarning = conditions?.StateFilesHealthy?.status === false ? conditions.StateFilesHealthy.message : '';
     const meta = stateWarning ? `⚠ ${stateWarning}` : (a.enabled===false?'打开详情查看需要处理的项目。':attachmentMeta(a));
     return { state:'attention', kicker:` · 需要关注`, main, meta, action:'details', action_label:'查看详情' };
@@ -36209,6 +36861,8 @@ function projectStatusBar({ context = {}, truth = {}, conditions = {}, task = nu
 
 
 
+/* ⚠️ 2026-10-01（她 §四#6）：「**点了保存才算太晚**」—— **选中对话那一刻就开算**，
+   ⚠️ **算不出来就如实说"还没测过"** —— 绝不编一个"约 3 分钟"出来（她最恨的那种对不上）。 */
 function scopeBudgetLine({ selected = 0, work = null, expected_ms = null, speed_confidence = null } = {}) {
   const n = Number(selected) || 0;
   if (!n) return '';
@@ -36335,7 +36989,7 @@ module.exports = { createTaskLogSession };
 const { META_ROOT, META_LOGS_ROOT } = require('../storage/meta-paths');
 const { currentSessionId } = require('./session-id');
 
-
+// 日志路径的匹配式（原来写死了老位置，账本搬家后必须跟着规范位置走）
 const LOGS_PATH_PATTERN = new RegExp(
   `^${META_LOGS_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\d{4}-\\d{2}-\\d{2}/[^/]+\\.json$`,
 );
@@ -36396,7 +37050,7 @@ function createTaskLog({ task_type, task_id, started_at = new Date().toISOString
     build_id: VERSION_CENTER.build || `app-${VERSION_CENTER.app}`,
     task_id: String(task_id),
     task_type: String(task_type),
-    
+    // 会话纪年：断电/关页面重启后，靠它一眼看出"这个 running 是上一次会话留下的死任务"
     session_id: currentSessionId(),
     trigger: String(trigger || 'user'),
     started_at: iso(started_at),
@@ -36470,9 +37124,9 @@ const TERMINAL = new Set(['succeeded','succeeded_with_warnings','failed','cancel
 
 function clone(value){ return value == null ? value : JSON.parse(JSON.stringify(value)); }
 
-
-
-
+// G3 收口：删除从未接线的单元 checkpoint 层（long-task-state/checkpoint、start/execute/safePoint/
+// persistCheckpoint 假持久化）。真实暂停/恢复由调用方（app-controller full-save / repair / audit）
+// 通过 last-sync 游标与审计 manifest checkpoint 承担——本模块只保留生产在用的 track 权威面。
 function createTaskRuntime({ now = () => Date.now(), logger = null } = {}) {
   const tasks = new Map();
   let sequence = 0;
@@ -36546,35 +37200,35 @@ module.exports={createTaskRuntime};
 },
 "src/runtime/ui-actions.js": function(module, exports, require) {
 'use strict';
+// ui-actions.js — 界面动作注册表（一处登记、一处委托、统一要求"必有反馈"）
+//
+// 为什么要有这个（真机教训 2026-09-15，连栽两次）：
+//   面板里的按钮是**动态渲染**出来的，以前每个按钮各自 addEventListener：
+//     · 挂早了（元素还不存在）→ 点了没反应
+//     · 挂的位置没盖住 → 点了没反应
+//     · 忙的时候 `if (busy) return` 静默返回 → 点了没反应
+//   业界做法：**事件委托 + 注册表**——所有动作在一张表里声明，整块界面只挂一个监听，
+//   点谁都能接住；并且注册时就强制写清"点了立刻给用户看什么"。
+//
+// 用法：
+//   const actions = createUiActions({ document, getContext });
+//   actions.register({ attribute: 'data-attachment-restock', label: '补货附件货架',
+//                      busyText: '正在检查附件货架…', run: async (ctx) => {...} });
+//   actions.mount();   // 一次即可（内部只挂一个 click 监听，捕获阶段）
+//
+// 约定（写进 API，不靠人记）：
+//   · attribute 必须带 data- 前缀，且全局唯一（重复注册会报错，不静默覆盖）
+//   · busyText 必填：**点了必须立刻有反馈**（这是硬要求，不是建议）
+//   · run(ctx) 里拿到 { target, event, context }；同时刻只有一件事在跑（isBusy 由调用方给）
+//   · 元素带 data-ui-action-busy="1" 时不再重复触发（防连点），但**仍然回一句反馈**，不静默
+//   · notify(text) 由调用方注入（一般是面板底部的状态行）；连点/撞车时用它把"正在做…"再喊一遍
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ⚠️ 关键细节（真机 2026-09-15 的"点了没反应"根因之一，别再踩）：
+//   整个面板挂在 `host.attachShadow({mode:'open'})` 里面。挂在 document 上的监听，
+//   浏览器会把 `event.target` **重定向成外壳 host**——它里面根本没有那些按钮，
+//   所以 `event.target.closest('[data-xxx]')` 永远是 null，委托看着写了、其实一件都接不住。
+//   正确做法：走 `event.composedPath()`（开放 shadow root 会给出真实路径，由内向外）。
+//   这个坑不写测试根本看不出来，所以 UIACT-007 专门钉它。
 function pathNodes(event) {
   if (event && typeof event.composedPath === 'function') {
     const path = event.composedPath();
@@ -36583,8 +37237,8 @@ function pathNodes(event) {
   return event?.target ? [event.target] : [];
 }
 
-
-
+// ⚠️ 2026-10-01：错的**话术只有一处**（`runtime/error-report.js`）。
+//   这里只负责"接住 + 说出去"，一个字都不自己编 —— 编在第二个地方就会跟它不一致。
 const { describeError } = require('./error-report');
 
 function createUiActions({ document: documentImpl, getContext = () => ({}), notify = null } = {}) {
@@ -36594,7 +37248,7 @@ function createUiActions({ document: documentImpl, getContext = () => ({}), noti
   const registry = new Map();
   let mounted = false;
   let inFlight = false;
-  let current = null; 
+  let current = null; // 正在跑的动作（撞车时要用它说清楚"是谁在跑"）
 
   function register({ attribute, label = '', busyText = '', run } = {}) {
     const key = String(attribute || '').trim();
@@ -36606,7 +37260,7 @@ function createUiActions({ document: documentImpl, getContext = () => ({}), noti
     return registry.get(key);
   }
 
-  
+  // 由内向外扫真实路径；同一路径上最里层的按钮赢（点图标不会误触外层按钮）
   function findAction(event) {
     for (const node of pathNodes(event)) {
       if (!node || typeof node.closest !== 'function') continue;
@@ -36628,9 +37282,9 @@ function createUiActions({ document: documentImpl, getContext = () => ({}), noti
     const found = findAction(event);
     if (!found) return false;
     const { action, element } = found;
-    
-    
-    
+    // 被挡下的点击**也要说话**，但说的必须是实话：
+    //   同一个按钮已在自己的活儿里 → 重复喊它自己的 busyText（它确实在跑）
+    //   别的动作在跑 → 明说"是哪一个在跑"（**不许**喊"正在重建…"，那是在骗人）
     if (element.dataset && element.dataset.uiActionBusy === '1') { say(action.busyText, { action, reason: 'already-running', running: current }); return true; }
     if (inFlight) {
       const text = current ? `「${current.label}」正在进行，等它结束再点「${action.label}」` : action.busyText;
@@ -36640,20 +37294,20 @@ function createUiActions({ document: documentImpl, getContext = () => ({}), noti
     inFlight = true;
     current = action;
     if (element.dataset) element.dataset.uiActionBusy = '1';
-    
+    // 点下去**立刻**喊 busyText：这条由注册表保证，不靠每个 run 自己记得写（"必有反馈"才是硬约束）
     say(action.busyText, { action, reason: 'start', running: action });
     try {
       await action.run({ target: element, event, context: getContext() });
     } catch (error) {
-      
-      
-      
-      
-      
-      
-      
-      
-      
+      // ⚠️ 真机缺陷（2026-09-18）：这里原来只有 finally、**没有 catch** —— 动作里一抛错，
+      //   异常就变成没人接的 promise rejection：界面上**一个字都不说**，她的感受是"按了没作用"。
+      //   她的规矩是"失败必须自带位置"，所以：**把原因原样说出来**（带上动作名字），
+      //   同时往控制台留一份（诊断包/DevTools 里能查到）。
+      //
+      // ⚠️ 2026-10-01（她定的总规矩）：「**不要给我莫名其妙的报错**……就是因为职责没有划清楚、
+      //   没有闭环才会莫名其妙地报错。」→ 所以这里不再直接喊 `error.message`（那常常是英文/术语），
+      //   改走**唯一那一处**（`runtime/error-report.js`）：① 一句人话 ② 你的东西动没动 ③ 一条出路。
+      //   技术细节（码、英文原话、出错的那一行）作为最后一句附注留在里面 —— 排查要用，但不当标题。
       const report = describeError(error, { actionLabel: action.label });
       say(report.text, { action, reason: 'failed', error, report, running: null });
       try { globalThis.console?.error?.(`[ui-actions] ${action.attribute} failed:`, error); } catch {  }
@@ -36668,7 +37322,7 @@ function createUiActions({ document: documentImpl, getContext = () => ({}), noti
   function mount() {
     if (mounted) return { mounted: true, count: registry.size };
     mounted = true;
-    
+    // 捕获阶段 + 一个监听：不管按钮什么时候生成，点下去都有人接
     documentImpl.addEventListener('click', (event) => { void dispatch(event); }, true);
     return { mounted: true, count: registry.size };
   }
@@ -36692,41 +37346,41 @@ module.exports = { createUiActions };
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+// update-check.js — 「检查更新」：连她的 GitHub，看线上有没有比你现在装的新
+//
+// 她 2026-09-29 要的（原话意思）：「加一个那个**检查更新**，然后他可以连那个 GitHub，
+//   然后如果有更新的话给一个**链接，就直接跳转到我的那个 GitHub 的那个页面**，这样子就比较方便一点。」
+//
+// ── 四条判据（纯函数，测试只测它）────────────────────────────────────────────
+//   · 线上版号 **比现在新** → `update-available`：给一个按钮跳到她的仓库页面
+//   · 线上版号 **跟现在一样** → `up-to-date`
+//   · 线上版号 **比现在旧** → `ahead`（她装的是开发线，跑在公开发布前面 —— 这是**实话**，不是错误）
+//   · **拿不到**（断网 / 限流 / 那个文件没了 / 版号读不出来）→ `unknown`，
+//     ⚠️ **绝对不许把"没查到"说成"已是最新"** —— 那是骗她。
+//
+// 版号从哪儿读：仓库里那个用户脚本自己的 `@version`（装的那个文件与仓库那份同一套编号）。
 
 const UPDATE_REPO_URL = 'https://github.com/zwmqcf/chatgpt-local-sync';
 const UPDATE_SCRIPT_URL = 'https://raw.githubusercontent.com/zwmqcf/chatgpt-local-sync/main/chatgpt-local-sync.user.js';
 const UPDATE_API_URL = 'https://api.github.com/repos/zwmqcf/chatgpt-local-sync/contents/chatgpt-local-sync.user.js';
 
-
-
-
-
-
+// 两个来源，按顺序试：**raw 先（轻），不通就用 API 顶上**。
+// ⚠️ 为什么要两个（2026-09-29 实测出来的，不是猜的）：
+//   `raw.githubusercontent.com` 在某些网络/某些进程里会被**直接掐断**（ECONNRESET），
+//   而 `api.github.com` 同一时刻是通的。只有一个来源的话，那种网络下她点一下就是"没查到"。
+//   两个都带 `Access-Control-Allow-Origin: *`（实测过），所以浏览器里都读得到。
 const UPDATE_SOURCES = Object.freeze([
   { id: 'raw', kind: 'raw', url: UPDATE_SCRIPT_URL },
   { id: 'github-api', kind: 'github-api', url: UPDATE_API_URL },
 ]);
 
-
+// 从用户脚本头部读 `@version`
 function parseUserscriptVersion(text) {
   const match = String(text || '').match(/^\s*\/\/\s*@version\s+(\S+)\s*$/m);
   return match ? match[1].trim() : null;
 }
 
-
+// GitHub 那个 contents API 回的是 base64。解出来的是 UTF-8 文本（有中文，不能按单字节读）。
 function decodeContentApiText(body) {
   let parsed = null;
   try { parsed = JSON.parse(String(body || '')); } catch { return null; }
@@ -36752,7 +37406,7 @@ function versionParts(value) {
   });
 }
 
-
+// -1 / 0 / 1（逐段比数值，不是比字符串 —— "3.0.9" vs "3.0.107" 不能比错）
 function compareVersions(a, b) {
   const left = versionParts(a);
   const right = versionParts(b);
@@ -36791,7 +37445,7 @@ function decideUpdate({ current = null, latest = null } = {}) {
   };
 }
 
-
+// 真去查一次。**永远不抛** —— 拿不到就如实返回 unknown（并把每个来源为什么失败记下来）。
 async function checkForUpdate({
   fetchImpl = globalThis.fetch,
   current = null,
@@ -36806,7 +37460,7 @@ async function checkForUpdate({
   for (const source of sources) {
     let body = '';
     try {
-      
+      // credentials: 'omit' —— 别把她的 ChatGPT 登录态带去 GitHub，不关那儿的事
       const response = await fetchImpl(source.url, { cache: 'no-store', credentials: 'omit' });
       if (!response || !response.ok) { tried.push(`${source.id}:http_${Number(response?.status) || 0}`); continue; }
       body = await response.text();
@@ -36948,12 +37602,12 @@ function validateStandardConversation(value) {
   return { ok: errors.length === 0, errors };
 }
 
-
-
-
-
-
-
+// 校验失败时把"是谁在哪儿校验的" + "被校验的是个什么东西"带进消息里。
+// 为什么必须这么做（真机 2026-09-13 的教训）：失败日志只保留 message，
+// 于是"到底哪个模块拿老格式去校验"只能靠猜——我连猜两处都不是，用户白跑了两轮。
+// 打包后所有模块在一个 .user.js 里，所以不能靠文件名排除自己，只能靠**函数名**跳过
+// 本模块自己的两帧（validationSite / assertStandardConversation），取真正的调用方；
+// 还要把被校验对象的关键特征写出来，一眼就能判断是"老格式"还是"某处自己造坏了"。
 function validationSite() {
   const frames = String(new Error().stack || '').split('\n')
     .map((line) => line.trim())
@@ -37104,8 +37758,8 @@ function createBrowserFsIo(rootHandle) {
       const writable = await handle.createWritable();
       await closeOrAbortWritable(writable, value);
     },
-    
-    
+    // `recursive` 是给"删目录"用的（Chrome 的 removeEntry 删非空目录必须带它）。
+    // 默认 false：老调用点删的都是文件，行为一点没变。
     async remove(relativePath, { recursive = false } = {}) {
       const { directory, name } = splitPath(relativePath);
       try {
@@ -37146,11 +37800,11 @@ function createBrowserFsIo(rootHandle) {
       await walkDirectory(rootHandle, '', out, typed);
       return typed.sort((a,b)=>a.path.localeCompare(b.path));
     },
-    
-    
-    
-    
-    
+    // 「只列**一个**文件夹里有哪些条目」—— 补货判断"这个交付区空不空"用的（2026-09-16）。
+    // 为什么不复用 listPaths：那个会走 walkDirectory **扫全库**（她真机 12000+ 条路径），
+    //   而"每次打开面板全库体检"正是她 2026-09-15 明令禁止的事。
+    // 这个只走到那一个文件夹，代价跟目录深度成正比。
+    // 不吞异常：文件夹不存在会抛 NotFoundError，交给调用方决定"不存在算不算空"。
     async listDir(relativePath) {
       const directory = await getDirectoryHandleAt(rootHandle, relativePath, { create: false });
       if (typeof directory.values !== 'function') throw new Error('directory handle values() required for listing one directory');
@@ -37270,12 +37924,12 @@ async function pickLibraryDirectory({
     error.code = 'library_permission_denied';
     throw error;
   }
-  
-  
-  
-  
-  
-  
+  // ⚠️ 2026-09-19 修审计 F19：**选一个目录 ≠ 换主库**。
+  //   以前这里一律 `store.set(handle)` —— 而"升到新目录"那条路也走这个函数挑目标，
+  //   于是她刚挑完文件夹、升级还没跑完（甚至失败），**下次打开记住的就已经是那个没升完的目标**：
+  //   这一次用旧库、下一次用新库，两边都不是完整的（审计 P27/P36 记录的就是这个）。
+  //   现在：只有"这就是选主库"时才落盘（默认 true）；升级选目标那条路传 `persist: false`，
+  //   由升级流程**在验证通过之后**才把它提交成主库。
   if (store && persist) await directoryDiagnostics.step('remember',()=>store.set(handle));
   return handle;
   });
@@ -37303,16 +37957,16 @@ async function restoreLibraryDirectory({
   };
 }
 
+/* 「她挑的这个文件夹，是不是在这个资料库里面？」—— 是就给"从库根到它"的相对路径。
+   她 2026-10-01 定的：「位置真矛盾」那一格要给一颗「选一个文件夹」（点开弹**系统选文件夹框**，
+   选它没列出来的目录）。可系统框能点到库外面去，而"把这条对话搬进这个文件夹"只在库内有意义 ——
+   所以这一道必须先过：`root.resolve(picked)` 给出从库根到它那一串名字；给不出来就是不在库里。
 
-
-
-
-
-
-
-
-
-
+   结果分三种，**不许含糊成一句"失败"**：
+     inside      在库里（folder 是相对路径；**空串 = 她挑的就是资料库根目录本身**）
+     outside     不在这个库里（或者在库的上一层）→ 调用方要如实说"不在你的资料库里"
+     unsupported 这个浏览器没有 resolve（算不出相对位置）→ 也要如实说，不许瞎猜一个路径出来
+   ⚠️ 它**只算路径，不动任何文件**。 */
 async function resolveLibraryRelativePath(rootHandle, pickedHandle) {
   if (!pickedHandle) return { status: 'outside', folder: '' };
   if (typeof rootHandle?.resolve !== 'function') return { status: 'unsupported', folder: '' };
@@ -37350,53 +38004,53 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// meta-paths.js — 账本/内部状态「放在哪」的唯一权威
+//
+// 规范依据《目录总规范_3.0.md》：
+//   90_工程文件/ = 杂物收纳（平时不显示）：账本(.chatgpt-export / .ai-chat-flow)
+//                 + 内部状态 + 提取历史 + 日志
+// 交接依据（24_交接_给下一段对话）：把账本从库根 .ai-chat-flow/ 移到 90_工程文件/。
+// 真机旁证：2.9.85 的干净库 ChatGPT新 账本就在 90_工程文件/conversation-index.json。
+//
+// 本模块的职责边界（重要）：
+//   - 只管「路径字符串怎么拼」和「这个路径算不算账本路径」；不读盘、不写盘、不依赖任何其它模块。
+//   - 全工程**只允许这一个文件**出现 `.ai-chat-flow` 字面量；
+//     其它模块一律 require 本模块（回归测试 closure-meta-root 的 META-003 会扫源码锁死这一点）。
+//   - 为什么这么严：老代码把位置写死在 53 处、20 个模块里；只搬一次位置却留着 53 处字面量，
+//     下次一定又长歪（收口工作单要求"防止再长出第二套"）。
 
 const ENGINEERING_ROOT = '90_工程文件';
 const META_DIR_NAME = '.ai-chat-flow';
 const META_ROOT = `${ENGINEERING_ROOT}/${META_DIR_NAME}`;
 
-
-
+// 老位置（库根）。仍然必须认得出来：3.0 接管老库时要能读到老位置的账本，
+// 否则会把一个有 300 多个对话的库当成空库（真机缺口的成因）。
 const LEGACY_META_ROOT = META_DIR_NAME;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ⚠️ 2026-09-18（3.0.99 清理）**删掉了 11 个"定义了没人用"的常量**：
+//   META_HISTORY_ROOT / META_PENDING_ROOT / META_PENDING_PREFIX / META_PENDING_DATA_ROOT /
+//   META_MIGRATIONS_ROOT / META_LEGACY_ROOT / META_CONTENT_STATE_ROOT / META_CONTENT_CONFLICT_ROOT /
+//   META_ACCOUNT_AUDIT_ROOT / META_ACCOUNT_AUDIT_MANIFEST_PATH / META_CHECKPOINT_PATH。
+//   **为什么它们是垃圾**：这些路径的真身各自长在"用它的那个模块"里
+//   （`raw/history.js` / `sync/transaction.js` / `sync/normal-sync.js` / `identity/index-migration.js` /
+//   `migration/runner.js` / `content/content-state.js` / `library/local-library-core.js`），
+//   这里再写一份**没有任何人读** —— 而本模块的立身之本正是
+//   "只允许一处定义"（见上面那段职责边界）。留着两份的定义，下次一定长歪。
+//   判据（她 2026-09-18）：「**代码垃圾不要留，全部都删掉**」。
+//   ⚠️ 2026-09-30：`assets/account-asset-audit.js` 那个**联网对账引擎整个删掉了**
+//   （第 6 批：管理里拿掉联网动作、库对账整块砍；"本地文件有没有坏/丢"那半截并进了附件视图③），
+//   所以它那份对账账的位置也**不再需要**（下面那个常量这次一起删）。
 
 const META_LOGS_ROOT = `${META_ROOT}/logs`;
 const META_TRACES_ROOT = `${META_ROOT}/traces`;
-
-
-
+// 「提取历史的小账」（`extractor.js` 每次提取写一份）。**留着**：它是被真用了的
+//   —— 产出写在 `extractor.js` 的 `HISTORY_META`，回归测试按这个常量去核那份文件在哪
+//   （`closure-extraction.test.js` / `closure-extraction-fixes.test.js`）。
 const META_EXTRACTION_HISTORY_ROOT = `${META_ROOT}/extraction-history`;
 
-
-
-
+// 下面这 6 个是 `runtime/app-controller.js` 用的**同一份定义**（2026-09-18 收拢）：
+//   以前 app-controller 自己又写了一遍同样的路径字符串，而这里那份没人读 —— 两份定义必然长歪。
+//   现在只有这一处，app-controller 从这里 import（`ACCOUNT_ASSET_AUDIT_MANIFEST_PATH` 那个名字除外）。
 const META_INDEX_PATH = `${META_ROOT}/index.json`;
 const META_ATTACHMENTS_PATH = `${META_ROOT}/attachments.json`;
 const META_RULES_PATH = `${META_ROOT}/classification-rules.json`;
@@ -37409,63 +38063,63 @@ const META_OUTPUT_PREFS_PATH = `${META_ROOT}/output-preferences.json`;
 const META_OUTPUT_ENTRY_STATE_PATH = `${META_ROOT}/output-entry-state.json`;
 const META_LEGACY_RULE_IMPORT_PATH = `${META_ROOT}/legacy-rule-import.json`;
 const META_QUICK_CATALOG_SNAPSHOT_PATH = `${META_ROOT}/quick-catalog-snapshot.json`;
-
-
-
-
-
+// 「这个库做过一次本地整理了没有」的记号（补名字 / 改本体文件名 / 铺两边货架）。
+// 为什么要有它：那三步里"铺货架"要列全库路径，属于全库体检 —— 每次打开面板都做会被用户骂
+//（真机 2026-09-15：什么都没动却等了一分多钟）。所以做成"第一次自动做一次、做完记一笔"。
+// 「这个库的主轴是哪一条」（2026-09-18 她拍板要的**设置项**：自命名在外 / 项目在外）。
+//   为什么不塞进账本 index.json：账本每次同步整份重写，设置会被顺手冲掉（`rename-map` 那条同理）。
 const META_STRUCTURE_PATH = `${META_ROOT}/library-structure.json`;
-
-
-
-
+// 「升级到新目录还没做完」的记号（2026-09-19 修审计 F19）：
+//   她在"升到新目录"那条路上挑了目标文件夹、升级跑到一半（或失败）时，
+//   这个文件记着"目标是哪个、做到哪一步"—— 这样它是一件**能接着做**的事，
+//   而不是"下次打开就悄悄用上那个没升完的库"（那就成了这次一个库、下次另一个库）。
 const META_LIBRARY_UPGRADE_PENDING_PATH = `${META_ROOT}/library-upgrade-pending.json`;
-
-
+// 「上一次自动看本地变化是什么时候、看到了什么」（2026-09-19 修审计 F23）：
+//   面板上要能如实说"上次检查：N 分钟前 / 这次为什么没查"。**它不是账本**，丢了随时能再查一次。
 const META_LOCAL_CHECK_PATH = `${META_ROOT}/local-check-state.json`;
 const META_LOCAL_REPAIR_STATE_PATH = `${META_ROOT}/local-repair-state.json`;
-
-
-
+// 「原名映射账」（冻结基线 02 §6）：网页上原来叫什么 → 你在本地把它改成什么，**长期保留**。
+//   为什么要单独一个文件：它是"本地改过的名不被网页名覆盖"的唯一依据；
+//   塞进 index 不行（index 每次同步整份重写，映射会被顺手冲掉）。
 const META_RENAME_MAP_PATH = `${META_ROOT}/rename-map.json`;
-
-
-
-
+// 「PDF 视图渲不出来的记录」（2026-09-16 真机缺陷之后加的）：
+//   真机上完整保存写了 40 多个对话的正文、一个 PDF 都没写，而**页面上什么都不说**
+//   （旧代码只往控制台打一句 console.warn）。她为此白等了一下午。
+//   这笔记录就是让"没做出来"能被看见、能被查 —— 一行一条，留最近两百条。
 const META_PDF_FAILURES_PATH = `${META_ROOT}/pdf-view-failures.jsonl`;
-
-
-
-
-
-
+// 「面板要的那几个数字」的现成汇总（2026-09-17）。
+// 为什么要有它：面板一打开要显示"已存几个 / 缺几个 / 几个拿不到 / 上次什么时候"，
+//   为了这几个数字，旧代码把**整份 7.6MB 附件台账**读进来现算（要 0.2 秒以上），
+//   而这份汇总只有几 KB —— 面板只读它，真要动附件时才去读大份。
+// ⚠️ 红线：它只是"镜子"。它必须跟明细一致（每次写盘时一起更新），
+//   对不上（台账比它新）就**作废重算**，绝不许拿旧数字糊弄用户。
 const META_PANEL_SUMMARY_PATH = `${META_ROOT}/panel-summary.json`;
-
-
+// 「查找附件」那份清单（几千行）。它只在用户**点开附件管理页**时才需要，
+//   所以单独一个文件、**打开面板时不读**（这就是"谁需要才读谁"）。
 const META_ATTACHMENT_FINDER_PATH = `${META_ROOT}/attachment-finder-rows.json`;
-
-
-
-
-
-
+// 「检查网页标题时用到的那些网页标题」（2026-09-30，UI 七条第 ④ 条那一处真缺）。
+//   为什么要有它：她定的是"那批候选也属**待处理**"，可扫候选要**联网**，
+//   而按她的口径「管理只管本地磁盘、只有导出会联网」→ `checkChanges` 不许联网。
+//   所以：**联网那一下由她点「检查网页标题」触发**，把那批标题记在这儿；
+//   `checkChanges` 只读这份记录、用同一套判据重推候选（判据在 `management/title-candidates.js`）。
+//   它只是**镜子**：丢了/坏了都只是"暂时看不到候选"，再点一次就补回来。
 const META_TITLE_CANDIDATES_PATH = `${META_ROOT}/remote-title-candidates.json`;
-
-
-
-
-
-
-
-
+// 「正式导出覆盖」记录（2026-09-30，附件 v8 施工清单 §K 第 1 步 / 冻结 §7）。
+//   为什么要有它：附件时间视图必须能区分「**这段现实时间没有形成正式导出覆盖**」和
+//   「有覆盖、但那段时间确实没有新增/更新对话」—— 旧实现只有"按对话更新时间分桶"，
+//   于是"没导出过"会被显示成 `0 / 0` 或 `100%`，她会以为查过了、其实平台根本没被读过。
+//   为什么不用现有 `acquisition_state.full_save_at`：那个字段**保留第一次的值**
+//   （`prior.full_save_at || null`），它回答的是"头一回是什么时候存的"，不是"最近一次覆盖"；
+//   而且快速提取也有自己的 acquisition 记录，混在一起会把两条线搅到一块。
+//   它只是**镜子**：丢了/坏了都只是"时间视图暂时说不知道"，下一趟正式导出就补回来。
 const META_EXPORT_COVERAGE_PATH = `${META_ROOT}/export-coverage.json`;
-
-
-
-
+// 「这次被接受的账号文件库 snapshot」（2026-09-30 附件 v8 施工清单 §K 第 9 步 / 冻结 §E1②）。
+//   为什么要有它：导出那一趟会去读账号文件库（联网），把"这次读到的范围/件数/读全没有"
+//   记下来；**管理页只读这份 frozen snapshot**（§E1⑥：绝不在管理页实时联网发现新对象）。
+//   它只是**镜子**：丢了/坏了只是"暂时不知道上次读的是哪一批"，下一趟导出就补回来。
 const META_FILE_LIBRARY_CAPTURE_PATH = `${META_ROOT}/file-library-capture.json`;
 
-
+// 老位置的具体文件（升级时读老库 / 迁移时对照用）
 const LEGACY_META_INDEX_PATH = `${LEGACY_META_ROOT}/index.json`;
 const LEGACY_META_MANIFEST_PATH = `${LEGACY_META_ROOT}/library.json`;
 function metaPath(relative = '') {
@@ -37473,7 +38127,7 @@ function metaPath(relative = '') {
   return rel ? `${META_ROOT}/${rel}` : META_ROOT;
 }
 
-
+// 这个路径算不算"插件的账本/内部状态路径"？（规范位置或老位置都算）
 function isMetaPath(value) {
   const path = String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!path) return false;
@@ -37482,7 +38136,7 @@ function isMetaPath(value) {
   return false;
 }
 
-
+// 把老位置换算到规范位置；不是账本路径就原样返回（绝不猜着改别人的路径）
 function canonicalizeMetaPath(value) {
   const path = String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!path) return path;
@@ -37492,7 +38146,7 @@ function canonicalizeMetaPath(value) {
   return path;
 }
 
-
+// 去掉账本前缀，拿到相对路径（不是账本路径返回 null）—— ⛔ 3.0.99 删掉了没人用的 `metaRelativePath`。
 
 module.exports = {
   ENGINEERING_ROOT,
@@ -37540,20 +38194,20 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+// state-json.js — 状态文件（账本/台账/快照）读取的**唯一权威**
+//
+// 为什么必须有它（真机事故 2026-09-12）：
+//   用户保存附件时断电，两个状态文件被写成**全 0**（文件分配了但数据没落盘）：
+//     attachments.json 7.1MB、account-asset-audit/latest.json 5.8MB
+//   而当时全工程有 **13 份各写各的 readJsonOptional**，其中保存链路上的两份
+//   （sync/normal-sync.js、runtime/app-controller.js）只容忍"文件不存在"，
+//   遇到解析失败直接 throw → 一个坏文件把"保存附件"和整个面板都打断（面板退化成 0 个对话）。
+//
+// 本模块的规矩：
+//   - **读**：坏文件绝不抛异常。要么给兜底值，要么用带状态的版本让调用方如实汇报。
+//   - **区分**三件事：文件不存在(missing) / 内容损坏(corrupt) / 正常(ok)。
+//     区分很重要：把"损坏"当"不存在"会静默丢账；把"不存在"当"损坏"会误报警。
+//   - **写**：覆盖前先留 `.bak`（断电时能退回上一份）。
 
 function decodeJson(bytes) {
   return JSON.parse(new TextDecoder().decode(bytes));
@@ -37567,8 +38221,8 @@ function isParseError(error) {
   return error instanceof SyntaxError || error?.name === 'SyntaxError';
 }
 
-
-
+// 断电特征：文件大小不为 0，但内容全是 0x00。
+// 光看"解析失败"分不出原因，认得出这个签名才能给用户一句有用的话。
 function looksZeroFilled(bytes) {
   if (!bytes || bytes.length === 0) return false;
   const sample = Math.min(bytes.length, 512);
@@ -37576,8 +38230,8 @@ function looksZeroFilled(bytes) {
   return true;
 }
 
-
-
+// 读一个状态文件，把"发生了什么"如实带回来：
+//   { status:'ok'|'missing'|'corrupt', value, path, reason, zero_filled, message, error }
 async function readStateJson(io, path) {
   const normalized = String(path || '');
   let bytes;
@@ -37587,7 +38241,7 @@ async function readStateJson(io, path) {
     if (isNotFound(error)) {
       return { status: 'missing', value: null, path: normalized, reason: 'not_found', zero_filled: false, message: '状态文件不存在（按空处理）。', error: null };
     }
-    
+    // 读盘的其它错误（权限、IO）也不许把整条链打断
     return {
       status: 'corrupt', value: null, path: normalized, reason: 'read_failed', zero_filled: false,
       message: `状态文件读不出来：${error?.message || error}`, error,
@@ -37612,15 +38266,15 @@ async function readStateJson(io, path) {
   }
 }
 
-
-
-
-
-
-
-
-
-
+// 容错读取：坏了/没有 → 给兜底值。**绝不抛异常**。
+// 需要知道"到底坏没坏"的地方请用 readStateJson。
+//
+// ⚠️ 2026-09-19 修审计 F12（**重要账本默认走恢复读取**）：
+//   以前这里只读主文件，坏了就直接给 fallback —— 于是"**有 .bak 也白有**"：
+//   主文件被断电写坏（全 0 / 空 / 半截 JSON）时，日常读取当它"不存在"，
+//   她的 `attachments.json` / `index.json` 那些账本会被当成空的（而 `.bak` 里明明躺着一份好的）。
+//   现在：主文件坏了就**自动退回 .bak**（`readStateJsonWithBackup` 那条现成的路），
+//   读回来的那一刻**留下痕迹**（`status: 'recovered-from-backup'`）；两个都坏/都没有才给 fallback。
 async function readJsonOptional(io, path, fallback = null) {
   const result = await readStateJsonWithBackup(io, path);
   return result.status === 'ok' || result.status === 'recovered-from-backup' ? result.value : fallback;
@@ -37632,13 +38286,13 @@ function encodeJson(value) {
 
 function backupPathFor(path) { return `${path}.bak`; }
 
-
-
-
-
-
-
-
+// 只做备份、不写主文件（给"自己已有原子写/校验写"的调用方用，比如 writeJsonVerified）
+//
+// ⚠️ 2026-09-19 修审计 F12：**坏主文件不许盖掉好的备份**。
+//   以前只要有内容就复制过去 —— 于是一个"全 0 / 空 / 半截"的坏主文件，
+//   会把上一份**好的** `.bak` 覆盖成同样坏的 → 真正需要救的时候没得救（审计样本 P22 就是这个）。
+//   现在：**先判断主文件是不是健康的**（能解析成 JSON）；健康才复制，坏了就**保留原来那份备份**，
+//   并如实报一句（`kept_backup: true`）—— 让调用方有机会知道"备份没更新"。
 async function backupStateFile(io, path) {
   const backupPath = backupPathFor(path);
   const outcome = { backup_path: backupPath, wrote_backup: false, kept_backup: false, reason: null };
@@ -37650,7 +38304,7 @@ async function backupStateFile(io, path) {
       outcome.kept_backup = hasBackup;
       outcome.reason = hasBackup ? `primary_${health.reason}` : `primary_${health.reason}_and_no_backup`;
       if (!hasBackup) {
-        
+        // 没有旧备份可保 → 还是把它留一份（至少留下现场，绝不让"唯一的证据"消失）
         const current = await io.read(path);
         if (current && current.length) { await io.write(backupPath, current); outcome.wrote_backup = true; }
       }
@@ -37659,18 +38313,18 @@ async function backupStateFile(io, path) {
     await io.write(backupPath, await io.read(path));
     outcome.wrote_backup = true;
     return outcome;
-  } catch { outcome.reason = 'backup_failed'; return outcome; }   
+  } catch { outcome.reason = 'backup_failed'; return outcome; }   // 备份失败不许挡住正式写入
 }
 
-
-
+// 覆盖前先留一份 .bak（把当前内容原样复制过去）。
+// 大状态文件（attachments.json 7MB 级别）每次整份重写都有暴露窗口，有 .bak 才退得回来。
 async function writeStateJsonWithBackup(io, path, value) {
   await backupStateFile(io, path);
   await io.write(path, encodeJson(value));
   return value;
 }
 
-
+// 读主文件；主文件坏了就退回 .bak，并把"是从备份救回来的"如实报出来。
 async function readStateJsonWithBackup(io, path) {
   const primary = await readStateJson(io, path);
   if (primary.status === 'ok') return primary;
@@ -37688,7 +38342,7 @@ async function readStateJsonWithBackup(io, path) {
   return primary;
 }
 
-
+// 给界面用的一句话（不含技术细节）
 function corruptStateMessage(result, label = '状态文件') {
   if (!result || result.status === 'ok' || result.status === 'missing') return '';
   if (result.zero_filled) return `${label}被断电/崩溃写坏了（内容全是 0），已按空处理；建议重新对账。`;
@@ -38144,9 +38798,8 @@ async function cleanupPaths(io, paths) {
 }
 
 /* ⚠️ 2026-10-06：附件取回区搬走以后，旧目录要收掉。
-   原来 commitLocalRewrite 只清 raw/json/markdown（见下面的 cleanupPaths 调用），
-   取回区是"复制到新位置"、旧目录从来没人管 —— 于是同一条对话在
-   `04_附件/未归类/` 和 `04_附件/占卜/` 各留一份，下一次本地审计看到
+   原来这里只清 raw/json/markdown，取回区是"复制到新位置"、旧目录从来没人管 ——
+   于是同一条对话在 `04_附件/未归类/` 和 `04_附件/占卜/` 各留一份，下一次本地审计看到
    "同一 conversation_id 两份取回区"，判成 uncertain 弹「这些本地变化需要你确认」。
    这就是"点了按预览整理、它也说执行了、卡却一直在"的根因。 */
 const SHELF_OWN_EXACT = new Set(['00 附件清单.json', '00_附件索引.json', '01 取回全部附件.cmd']);
@@ -38208,6 +38861,7 @@ function obsoletePathsForLayers({ indexed = null, nextPaths = {}, kinds = [], li
     const old = pathFromIndex(indexed || {}, kind);
     if (old && !liveSet.has(old)) out.push(old);
   }
+  // 额外的"确定可以收"的路径（目前用于"多份取回区副本、内容一致"时那几份多余目录）
   for (const extra of extraPaths) { if (extra) out.push(extra); }
   return out;
 }
@@ -38526,8 +39180,7 @@ async function commitLocalRewrite({
   
   
   /* 旧位置清理：raw/json/markdown 之外，**已启用的 pdf / word 也要收**。
-     原来写死三种，于是每次换文件夹都在 03_PDF 旧位置留一个孤儿 PDF。
-     只针对 finalPaths 里真的有目标的层（=已启用层），没启用的层不碰。 */
+     原来写死三种，于是每次换文件夹都在 03_PDF 旧位置留一个孤儿 PDF。 */
   const obsoleteKinds = ['raw', 'json', 'markdown', 'pdf', 'word'].filter((kind) => Boolean(finalPaths?.[kind]));
   const oldAttachmentView = pathFromIndex(indexed, 'attachments');
   // 本地审计报出"多份副本、内容一致"时，把多余的那几份目录一并收掉。
@@ -39298,6 +39951,12 @@ module.exports = {
 
 
 
+// 目录规范（2026-09-06 用户拍板：按 2.9.85 编号规范，3.0 全面对齐）
+// 内容层：00_原始 / 01_JSON / 02_Markdown / 03_PDF（PDF = Markdown 渲染视图，非第四数据源）
+// 关系/本体层：04_附件（对话关系视图）/ 20_文件库（附件本体平铺）
+// 门：10_项目 / 11_归档 / 12_已删除；90_工程文件（账本/内部状态）
+/* ⚠️ 2026-09-30（她定的 §V5）：**前五层的目录名不再写死在这里** ——
+     （她改了号之后，只有"看名字那半截"的认法才认得出来）。 */
 const layerNumbering = require('../library/layer-numbering');
 const RAW_ROOT = layerNumbering.DEFAULT_LAYER_DIRECTORIES.raw;
 const JSON_ROOT = layerNumbering.DEFAULT_LAYER_DIRECTORIES.json;
@@ -39306,25 +39965,33 @@ const PDF_ROOT = layerNumbering.DEFAULT_LAYER_DIRECTORIES.pdf;
 
 
 
+/* ⚠️ 2026-10-01（她定的：**保存时真产一份 Word**）：`0N_Word` 这一层也进"四层"那一套。
+   号仍然按她排的位置走（附件 = 最大号 + 1），这里只是把这一层的目录名接进来。 */
 const WORD_ROOT = layerNumbering.DEFAULT_LAYER_DIRECTORIES.word;
 const ATTACHMENT_VIEW_ROOT = layerNumbering.DEFAULT_LAYER_DIRECTORIES.attachments;
 
 
+// 她排的顺序 → 这一趟用哪几个目录名。⚠️ **那份状态住在 `layer-numbering` 里**（纯模块、不成环），
+//   这里只是转个手 —— 因为 path-plan 自己是被 require 的大户，让它持有状态会成环（踩过一次）。
 function setLayerOrder(order) { return layerNumbering.setCurrentOrder(order); }
 function currentLayerDirs() { return layerNumbering.currentDirs(); }
 
 
+// ⚠️ 没有 `PROJECT_ROOT` 了（2026-10-01）：它只给"副轴那一份"那三个死函数用（见下面那段说明），
+//   一起删了。`10_项目` 这个目录名在真正写它那几个模块里各自有常量（project-placement / project-rename…）。
 const ARCHIVE_ROOT = '11_归档';
 const DELETED_ROOT = '12_已删除';
 const LIBRARY_ROOT = '20_文件库';
 const ENGINEERING_ROOT = '90_工程文件';
 
+// 两个"门"（归档 / 已删除）——**一处定义**，别处都引用它（F16 就是被"两处各写一份"坑到的）
 const GATE_ROOTS = [ARCHIVE_ROOT, DELETED_ROOT];
 
 /* 「项目视图」在库根的容器名。项目自己的那套（自带格式层）住在它里面。
    注意：它和 SELFNAMED_ROOT 是**两个平等的副轴容器**，不是"项目视图专用"。 */
 const PROJECT_ROOT_COMPAT = '10_项目';
 
+// 四层 + Word + 货架的根（判"这是哪一层"要用；`movedToAxisPath` 靠它认出层，认不出就不动）
 const LAYER_ROOTS = [RAW_ROOT, JSON_ROOT, MARKDOWN_ROOT, PDF_ROOT, WORD_ROOT, ATTACHMENT_VIEW_ROOT];
 
 
@@ -39336,8 +40003,13 @@ const LAYER_ROOTS = [RAW_ROOT, JSON_ROOT, MARKDOWN_ROOT, PDF_ROOT, WORD_ROOT, AT
 
 
 
+/* ⚠️ 2026-10-01（她定的：**JSON / Markdown / PDF / Word 这四层是平级的，走同一个逻辑**）：
+   **她关着的那一层 → 这一趟就没有落点（null）**，调用方一律照一条规矩办：
+   **没落点 = 这一层这一趟一个字节都不碰**（不写、不搬、不删，账本里原来那条路径照旧）。
+      这一版把口子从两处焊死：`layerPath()` 没根一律给 null，四层也一律走同一条判据。 */
 const LAYER_KINDS = Object.freeze(['json', 'markdown', 'pdf', 'word']);
 
+// 四层各自的叶子（同一个形状：`<名字>__<短id>.<后缀>`）—— 一处拼，四层不许各写一份
 function layerLeaves(stem) {
   return { json: `${stem}.json`, markdown: `${stem}.md`, pdf: `${stem}.pdf`, word: `${stem}.docx` };
 }
@@ -39353,6 +40025,7 @@ function shortId(conversationId) {
 }
 
 
+// 没命名的那一类，文件夹叫什么（**一处定义**：别处别再各写一份字面量）
 const UNCLASSIFIED_FOLDER = '未归类';
 
 function classificationSubdir(classification = {}) {
@@ -39374,6 +40047,19 @@ function classificationSubdir(classification = {}) {
 
 
 
+// ── 「归档 / 已删除」= **门**，不是分类（2026-09-18，按她说的"看意义，不看现在怎么写"改）────────
+//
+// 她的口径（原话意思）：「**既然我已经归档了**，那我就不希望我在我自己的分类里面看到它。
+//   **它应该是按 GPT 那样子走**」——ChatGPT 的归档 = 挪出去、不占你的分类列表。
+//
+// 改之前的样子（她真库实测）：`00_原始` 下面长这样
+//   交流 / 健身 / 占卜 / **已删除** / **归档** / 播客 / 未归类 / …
+//   —— "归档"和"已删除"跟她自己的分类**并排混在一起**，正是她不想要的。
+// 改之后：归档的进 `11_归档/<层>/<原分类>/…`、删掉的进 `12_已删除/<层>/…`（门内套四层，
+//   与冻结《00_目录总规范_3.0》§一 和 `10_项目` 那个门完全一致），
+//   分类那一列里就只剩她自己的分类了。
+//
+// 判据只有一处（这里）：分类名以 `归档` / `已删除` 开头 = 它住在对应的门里。
 const GATE_BY_PREFIX = [
   { prefix: '归档', root: ARCHIVE_ROOT },
   { prefix: '已删除', root: DELETED_ROOT },
@@ -39401,6 +40087,20 @@ function gateAndFolder(classification = {}) {
 
 
 
+// ── 「主轴」= 摆在门外的那一列（2026-09-18，她拍板要的"翻转"）────────────────────────────
+//
+// 她的话（意思）：「我们现在是**把项目放进二级文件夹、把自命名摆在外面**。可有人的库是**以项目为主**的
+//   —— 那是不是可以有一个功能，把这个二级目录**转过来**：**自命名收进门**（`10_自命名`）、
+//   **项目摆在外面**，直接就是 `00_原始/<项目名>/…`？这东西得**在设置里**做，让人自己选。」
+//
+// 于是有两种轴（**默认还是现在这种，不选就什么都不变**）：
+//   · `classification`（默认）：**自命名分类**在外 → `00_原始/<分类>/…`；项目收进 `10_项目` 那个门。
+//   · `project`：**项目**在外 → `00_原始/<项目名>/…`；自命名分类收进 `10_自命名` 那个门。
+//   ⚠️「归档 / 已删除」**两种轴下都还是门**（`11_归档` / `12_已删除`）——它们是**状态**，不是轴。
+//
+// 一条口径（她 2026-09-18 亲口）：**没有项目的对话不建文件夹**（跟"没有附件就不需要有附件文件夹"一个道理）
+//   → 轴段是空串，它就待在那一层的根上：`00_原始/<对话>.raw.json`。
+//   「功能要全，用不用看用户自己的情况。」
 const SELFNAMED_ROOT = '10_自命名';
 const AXIS_CLASSIFICATION = 'classification';
 const AXIS_PROJECT = 'project';
@@ -39409,6 +40109,7 @@ const AXES = [AXIS_CLASSIFICATION, AXIS_PROJECT];
 function normalizeAxis(value) { return AXES.includes(value) ? value : AXIS_CLASSIFICATION; }
 
 
+// 项目名当文件夹用（她库里项目名就是中文，只做文件名净化）
 function projectSubdir(projectName) {
   const name = String(projectName || '').trim();
   return name ? cleanSegment(name) : '';
@@ -39427,6 +40128,10 @@ function projectSubdir(projectName) {
 
 
 
+/* ── 「门外有没有自命名的东西」——**只有项目轴用得上**（她 2026-10-01 定稿的那一条）──────────
+       **你就直接平铺就可以了。然后呢，如果外面有自命名的那你才需要有未分类**，
+       **你命名的就进命名，没有命名就进未分类**，明白吗」
+   ⚠️ 这份状态**只在项目轴下有意义**：`app-controller` 只在项目轴时才算它（默认轴连账本都不用读）。 */
 function entryHasNaming(entry) {
   const folder = gateAndFolder(entry?.classification || {}).folder;
   return Boolean(folder) && folder !== UNCLASSIFIED_FOLDER;
@@ -39434,20 +40139,23 @@ function entryHasNaming(entry) {
 
 
 
+// 扫一眼账本：门外（没有项目归属的）那些对话里，**有没有任意一条带着自命名**。
+//   纯函数（只读 index），判据只有这一处 —— 调用方算好交给 `setOutsideHasNaming`。
 function outsideHasNaming(index) {
   const conversations = index?.conversations && typeof index.conversations === 'object' ? index.conversations : {};
   for (const entry of Object.values(conversations)) {
     if (!entry) continue;
-    if (projectNameOfEntry(entry)) continue;             
+    if (projectNameOfEntry(entry)) continue;             // 有项目的属于项目那一条，不算"外面"
     if (entryHasNaming(entry)) return true;
   }
   return false;
 }
 
-let outsideNaming = false;                                 
+let outsideNaming = false;                                 // 默认 false = 平铺（= 今天的行为）
 function setOutsideHasNaming(value) { outsideNaming = Boolean(value); return outsideNaming; }
 function outsideHasNamingNow() { return outsideNaming; }
 
+// 测试 / 只读预演用：跑完**必须**恢复（跟 `withConfirmedAxis` 一个规矩）
 function withOutsideHasNaming(value, run) {
   const previous = outsideNaming;
   outsideNaming = Boolean(value);
@@ -39500,25 +40208,19 @@ function unclassifiedFolder() { return categoriesInUse ? UNCLASSIFIED_FOLDER : '
 
 
 
-/* ═══════════════════════════════════════════════════════════════════════════
-   ⚠️ 2026-10-06 新算法（A 批）：两个维度【平等】算位置。
-
-   旧算法（axisPlacement，下面那条仍在）的偏心之处：
-       先算「自命名那一套」（分类），项目只是"抢到了就替换"。
-       于是"项目轴 + 这条没项目"就退回自命名、再套个 10_自命名 ——
-       容器成了"退回时找的地方"，项目成了自命名的附属。
-       直接后果：自命名为主轴时，有项目的对话落到「未归类」，
-       和真正的未归类并排摆着（真机上就是这个样子）。
-
-   新算法不再有"先后"，只有两个平等的坐标：
-       项目坐标 = 属于哪个项目（没有就是空）
-       分类坐标 = 属于哪个分类（没有就是空）
-   再按主轴决定谁平铺、谁收进容器：
-       主轴 = 项目    → 项目坐标平铺；分类坐标收进 10_自命名
-       主轴 = 自命名  → 分类坐标平铺；项目坐标收进 10_项目
-   副轴坐标是空的时候，那一份根本不产生，容器也不该凭空建。
-   ═══════════════════════════════════════════════════════════════════════════ */
-
+// 这一条对话在"当前轴"下的位置：`{gate, folder}`
+//   ① 归档 / 已删除 —— 不管哪条轴，**先看状态**：进状态门，门里保留**主轴那一段**（照现在的规矩）
+//   ② 否则在主轴上：默认是自命名分类；选了"项目在外"就是项目名（**没有项目 = 空段，不建文件夹**）
+// 这一条对话在"当前轴"下的位置：`{gate, column, folder}`
+//   ⚠️ 规则是她 2026-09-18 亲口捋清并点头的（**一条对话只住一条**）：
+//     · 默认轴：自命名分类摆在门外（分类 / 没分类就是 `未归类` —— 现状，一个字不变）。
+//     · 项目轴：**有项目的**按项目摆在门外；**没项目的属于"自命名"那一条 → 收进 `10_自命名` 那个门**
+//       （门里按它自己的情况放：有命名就按命名分文件夹；**全都没命名就直接散着，连"未分类"都不建**）。
+//     · 归档 / 已删除**任何时候都优先**（它们是状态），门里那一段仍然保留"主轴那一段"。
+//   她的原话（意思）：「关键在用不用得上 —— 我放进项目里有的，那这个项目文件夹就得有；
+//     如果他全都在项目里用、外面什么都没有，那他就不需要有这个 10；
+//     如果外面散着一些、它们没命名，那 `10_自命名` 里就**直接散着**（没有"未分类"这一层）；
+//     如果外面那些散件**自己有命名**，那 `10_自命名` 里就跟现在一样按命名分文件夹。」
 /* 这一格"有没有分类"：
    · classification.folder 是明确给过的分类名 → 有
    · kind 是 未归类 或空 → 没有（此时要看库里有没有分类体系，见 categoryFolderFor）
@@ -39616,6 +40318,8 @@ function axisPlacement({ classification = {}, projectName = '', axis = AXIS_CLAS
   }
   
   
+  // 没项目 → 它是"自命名"那一条的；门里的段 = 它自己的命名；**没命名的**看门外那一眼：
+  //   门外有自命名的东西 → 给它一个「未归类」可去；门外一条都没有 → 平铺（连「未归类」都不建）。
   const folder = state.folder === UNCLASSIFIED_FOLDER
     ? (outsideNaming ? UNCLASSIFIED_FOLDER : '')
     : state.folder;
@@ -39632,12 +40336,17 @@ function axisPlacement({ classification = {}, projectName = '', axis = AXIS_CLAS
 
 
 
+/* ⚠️ 2026-10-01（§V5 收尾的顺手清查）：这一段原来还有三个东西 —— `secondaryViewPaths()`
+   **三个都是死代码**：`secondaryViewPaths` 全工程一个调用点都没有（只有它自己调后面两个），
+   `library-upgrade-run` / `project-rename` 那几处读与写（`PROJECT_ROOT` 常量各模块自己有）。 */
 function layerPath({ root, gate, folder, leaf }) {
   
 
 
 
 
+  /* ⚠️ **没有根就不许拼路径**（2026-10-01，她定的"四层同级"那一批的根因）：
+     所以宁可是 null（= 这一趟这一层没有落点，调用方一律不碰它），也绝不拼半条路径出来。 */
   if (!root) return null;
   return [gate, root, folder, leaf].filter((part) => part !== '' && part !== null && part !== undefined).join('/');
 }
@@ -39650,10 +40359,19 @@ function layerPath({ root, gate, folder, leaf }) {
 
 
 
+// ── 「这个库确认的结构设置是哪条轴」——**唯一那一处**（2026-09-19 修审计 F16 的第二半）────
+// 审计的现场（P23/P24）：换完主轴之后，**普通的保存计划器还是按分类算路径** ——
+//   于是她下次保存那一条时，插件认为"它该在分类那边"、提出一次 relocate，
+//   把刚搬过去的对话**又搬回来**（路径计划自己跟自己打架）。
+// 根因：轴的判据散在调用点上（`axis` 参数默认永远是 `classification`）——
+//   一共有十几处 `conversationAssetPaths*` / `planConversation` 调用，谁忘了传谁就按老轴算。
+// 修法：**结构设置住在这个模块里**（一处定义、所有路径规划都读它）。默认仍是 `classification`
+//   —— 不选就一个字节都不变（AXIS-001 钉着）—— 只有确认过结构设置的库才会被置成 `project`。
 let confirmedAxis = AXIS_CLASSIFICATION;
 function setConfirmedAxis(value) { confirmedAxis = normalizeAxis(value); return confirmedAxis; }
 function getConfirmedAxis() { return confirmedAxis; }
 
+// 临时换一条轴（测试 / 预演用）：跑完**必须**恢复，不然脏的是整个进程
 function withConfirmedAxis(value, run) {
   const previous = confirmedAxis;
   setConfirmedAxis(value);
@@ -39710,6 +40428,7 @@ function logicalTargetFromLibraryPath(path, { index = null, axis = null } = {}) 
   return result;
 }
 
+// 四层 + 货架（**主权那一份**，摆在门外）。没传 axis / project_name 的老调用点 = 默认轴 = 行为一个字不变。
 function conversationAssetPaths({ title, conversation_id, classification, project_name = null, axis = null, layerDirs = null }) {
   /* ⚠️ 2026-10-06 B 批：位置改用新算法（两个维度平等）。
      旧 axisPlacement 的偏心逻辑会让“自命名轴 + 有项目”落到分类文件夹，
@@ -39741,6 +40460,15 @@ function conversationAssetPaths({ title, conversation_id, classification, projec
 
 
 
+// 真要搬的时候用它（主轴那一份专用）：**只换主轴那一段，文件名一个字节不改**。
+//   ⚠️ 为什么不重新拼一个完整路径：`conversationAssetPaths` 的叶子是按**现在的标题/短 id** 拼的，
+//   而老文件的叶子里还留着当年的旧名字（真库里就有 `小说三交接 շարունակ_tagger__3d454e.pdf`）。
+//   拿它当目标 = 顺手替她改一堆文件名。**翻转就是翻转，不许夹带改名**（她 2026-09-18 那次审计的教训形状）。
+//
+// ⚠️ 2026-09-19 修审计 F16（P1，路径会变坏）：原来这里拿 `parts[0]` 当"层"。
+//   可文件**已经在门里**的时候（`11_归档/01_JSON/A/test.json`），`parts[0]` 是**门**不是层 ——
+//   于是搬出来变成 `11_归档/11_归档/Proj/test.json`：**门套了两层、JSON 那一层没了**。
+//   现在：先把**已有的门剥掉**（门可能不止一层，循环剥），剩下的第一段才是层；层认不出来就不动。
 function movedToAxisPath({ classification = {}, projectName = '', axis = AXIS_CLASSIFICATION, from = '' } = {}) {
   /* ⚠️ 2026-10-06 B 批：换成用新算法，并认得出“带容器的来源”。
      旧写法只剥 11_归档 / 12_已删除，遇到 10_自命名/… 或 10_项目/…
@@ -39787,6 +40515,9 @@ function applyLocalLeafNames(paths, indexed = null) {
     
     
     
+    // ⚠️ 2026-10-01：**没有落点的那一层不许被"改成空串"** —— `replacePathLeaf(null, 名)` 会返回 ''，
+    //   而 '' 和 null 在下游是两种意思（'' 会被当成"有条路径"、`path && ...` 一类写法却把它当了真）。
+    //   她关掉这一层时这里本来就该是 null，照旧是 null。
     if (local[kind] && next[kind]) next[kind] = replacePathLeaf(next[kind], local[kind]);
   }
   return next;
@@ -39798,6 +40529,12 @@ function applyLocalLeafNames(paths, indexed = null) {
 
 
 
+// 「这条对话属于哪个项目」——**只认账本里记的归属**（`project_memberships`）。
+//   ⚠️ 为什么路径规划需要它（2026-09-19 修审计 F16 的第二半）：
+//     "项目在外"那条轴下，**项目名就是主轴那一段** —— 算路径时不知道项目名，
+//     算出来的就是 `10_自命名/…`（没项目的那些走门里），跟她实际搬过去的位置对不上 →
+//     `planConversation` 会判"位置漂移"、提出 relocate，把刚搬过去的又搬回来（P24 就是这个）。
+//   判据本身在 `conversation/project-placement.js` 的 `membershipOf`（**一处定义**），这里只负责取用。
 function projectNameOfEntry(entry = null) {
   const { membershipOf } = require('../conversation/project-placement');
   return String(membershipOf(entry)?.name || '');
@@ -39808,6 +40545,10 @@ function conversationAssetPathsForEntry({ title, conversation_id, classification
   
   
   
+  // ⚠️ `project_name` / `axis` **必须原样转下去**：全工程算路径几乎都走这个函数，
+  //   忘了传 = 翻转时"主轴算对了、账本算错了"（那样每一层都会被判成"位置漂移"，反复搬）。
+  //   `axis: null` = 用**这个库确认的结构设置**；`project_name: null` = 从账本里取它的项目归属
+  //   （见上面 `confirmedAxis` 与 `projectNameOfEntry` 两段）。
   const projectName = project_name == null ? projectNameOfEntry(indexed) : project_name;
   return applyLocalLeafNames(conversationAssetPaths({ title, conversation_id, classification, project_name: projectName, axis }), indexed);
 }
@@ -39851,6 +40592,8 @@ function planConversation(remote, indexed, { classification = null } = {}) {
   
 
 
+  /* ⚠️ 2026-10-01（她定的"四层同级"）：**这一趟没有落点的那一层不参与"位置漂移"判断**。
+     白提一次 relocate；真去搬的话还得先问"搬到哪"，而那一层这一趟根本没有落点。 */
   const pathDrift = (expected.json ? oldJson !== expected.json : false)
     || (expected.markdown ? oldMarkdown !== expected.markdown : false);
   if (pathDrift) {
@@ -39893,27 +40636,31 @@ module.exports = {
   planConversation,
   freshAttachmentRefreshDecision,
   
+  // 归档/已删除 = 门（`11_归档` / `12_已删除`）—— 分类列表里不该再看见它们
   gateAndFolder,
   GATE_ROOTS,
   LAYER_ROOTS,
   
+  // 主轴（2026-09-18）：默认 `classification`（自命名分类在外）；`project` = 项目在外、自命名收进 `10_自命名`
   AXIS_CLASSIFICATION,
   AXIS_PROJECT,
   AXES,
   SELFNAMED_ROOT,
-  PROJECT_ROOT_COMPAT,
   normalizeAxis,
   axisPlacement,
   axisPlacement2,
   composePath,
   categoryExplicit,
+  PROJECT_ROOT_COMPAT,
   layerPath,
   movedToAxisPath,
   
+  // 「这个库确认的结构设置是哪条轴」——一处定义，所有路径规划都读它（审计 F16）
   setConfirmedAxis,
   getConfirmedAxis,
   withConfirmedAxis,
   
+  // 「门外有没有自命名」（她 2026-10-01 定的那一条）——判据一处，状态住在这个模块里
   UNCLASSIFIED_FOLDER,
   entryHasNaming,
   outsideHasNaming,
@@ -39941,12 +40688,18 @@ const { META_ROOT, META_INDEX_PATH } = require('../storage/meta-paths');
 
 
 
+// ⚠️ 2026-09-29（第 7 批）：这一行现在是**默认值**（调用方不传 `artifactKinds` 时才用它），
+//   **不是**"每次都必须落这三层"的硬规矩了 —— 见 normalizeArtifactKinds 上面那段注释。
 const REQUIRED_ARTIFACTS = Object.freeze(['raw', 'json', 'markdown']);
 const LOCAL_UNAVAILABLE_ARTIFACTS = Object.freeze(['json', 'markdown']);
 
 
 
 
+// pdf 是可重建阅读视图（2.9.85 语义：PDF 永远可重建，缺了可补、不阻塞正文）；
+// 不进 REQUIRED，允许作为可选 artifact 随提交落盘并在 index 记录 pdf_path。
+// ⚠️ 2026-09-29（第 7 批）加了 `word`：她设置里"存哪几层"有这一格，事务这边先放行
+//   （生产者还没做 —— 保存时落 Word 需要 markdown→docx 那一步，见施工单 T2 第 7 批）。
 const ALLOWED_ARTIFACTS = new Set([...REQUIRED_ARTIFACTS, 'content_state', 'history', 'pdf', 'word']);
 
 const COMMIT_STAGE = Object.freeze({
@@ -40095,6 +40848,8 @@ function normalizeArtifactKinds(value = REQUIRED_ARTIFACTS) {
 
 
 
+  /* ⚠️ 2026-09-29（她定的，施工单第 7 批）：这里原来是一条**硬规矩** ——
+     谁决定"这次落哪几层"？**只有一处**：`library/conversation-projection.js` 按库设置 `save_layers` 裁。 */
   if (!kinds.includes('raw')) {
     throw new Error('raw is required for every conversation commit');
   }
@@ -40296,6 +41051,9 @@ function indexUidForRecord(index, record) {
   
   
   
+  // A v2 identity-aware commit may target a brand-new UID that is not in the index yet.
+  // If the pending record carries an explicit UID, it is authoritative. Legacy pending
+  // records have no conversation_uid and fall through to the unique native-id recovery path.
   if (direct) return direct;
   const nativeId = String(record?.conversation_id || '');
   const matches = Object.entries(index?.conversations || {}).filter(([, entry]) => String(entry?.conversation_id || entry?.source_identity?.native_conversation_id || '') === nativeId).map(([uid]) => uid);
@@ -40606,7 +41364,7 @@ function createAppShell({ root, launcher, overlayHost, hideDelayMs=280, onBefore
   }
   function isOpen(){return openState;}
 
-  
+  // The panel starts visually and interactively closed. The launcher is not inside root.
   root.hidden=true;
   sealHiddenState();
   applyClosedInteractionState();
@@ -40690,33 +41448,33 @@ module.exports = { createBreathFilterWire };
 },
 "src/ui/copy.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/*
+ * src/ui/copy.js —— **界面上每一句看得见的话，都从这一处拿**（她 2026-10-01 定的：
+ *   「把图标文案，还有就是哪怕这些按钮的名称啊、图标按钮的名称文案，**只要是文字的**，
+ *     还有动画，**全部都给我解耦**，到时候呢，我才可以去修改，就定位修改就比较方便」）。
+ *
+ * 怎么用（渲染层**只写键，不写整句** —— 跟 `tips.js` / `icons.js` / `motion.js` 一个性质）：
+ *   const { c, t } = require('../copy');
+ *   `<button class="primary">${c('export.action.save.full')}</button>`
+ *   `<div class="count">${t('export.readout.count', { shown, total })}</div>`   // 模板里写 {shown} / {total}
+ *   ⚠️ 例子里的键**必须是表里真有的**（原来举的 `export.action.primary` 是个幽灵键 ——
+ *      COPY-003 改成只扫去注释的文本之后，注释里的例子不再算"用到了"，举一个不存在的键只会误导下一段对话）。
+ *
+ * ⚠️ 四条规矩：
+ *   ① **改字只改 `src/ui/copy/<站>.js`** —— 那底下按站分：`shell` `export` `extract` `manage` `set` `attachment`。
+ *      渲染文件、接线文件、外壳里**不许再出现中文字面量**（判据：`tests/closure-copy-decoupling.test.js` COPY-004，
+ *      按"每个文件只许往下"的预算记着）。
+ *   ② 键的格式：`<站>.<块>.<名>`（小写 ascii + 数字 + 点），**一旦发出去不要改**（渲染层按它取字）。
+ *   ③ 键写错**当场抛** —— 不许静默给空（界面上少一句该说的话，还没人知道）；两个站表里**同一个键**也不许（当场抛）。
+ *   ④ 表里**不许出现反引号**（会被打包的模板字符串截断 —— 这个工程踩过三次）、不许出现 `**`（markdown 星号，
+ *      她截图里真的看见过星号显示在界面上）。
+ *
+ * ⚠️ 这个目录在 `src/ui/` 底下是**故意的**：`tests/_source-code.js` 的 `readUi()` = 外壳 + `src/ui` 底下每一个，
+ *    所以那些"界面这一层里必须出现某句话"的老守卫**照样找得到它**（不然搬一次文案就要重钉一批守卫）。
+ */
 (function (module, exports, require) {
 
-  
+  /* 按站分的表（表的入口只有这一个 —— 别处不许再定义文案） */
   const STATION_TABLES = [
     ['shell', require('./copy/shell')],
     ['export', require('./copy/export')],
@@ -40729,8 +41487,8 @@ module.exports = { createBreathFilterWire };
   const COPY = {};
   for (const [station, table] of STATION_TABLES) {
     for (const key of Object.keys(table)) {
-      
-
+      /* ① 键的前缀必须跟它所在的那张表一致（不然"去哪个文件改"这件事就说不清了）；
+         ② 同一个键不许出现在两张表里（后写的会静默盖掉前一个 —— 这个工程最恨"一处算两处念"）。 */
       if (key.split('.')[0] !== station) {
         throw new Error(`copy/${station}.js 里的键 "${key}" 前缀不对（应该是 "${station}." 开头）`);
       }
@@ -40744,15 +41502,15 @@ module.exports = { createBreathFilterWire };
   }
   Object.freeze(COPY);
 
-  
+  /* 取一句话：`c('export.action.save.full')`。键不存在**当场抛**。 */
   function c(key) {
     const text = COPY[key];
     if (text === undefined) throw new Error('copy 表里没有这个键：' + key);
     return text;
   }
 
-  
-
+  /* 取一句**带空**的话：`t('set.log.unreadable', { text })` → 把 `{text}` 换掉。
+     ⚠️ 用 split/join 不用 replace（`String.replace` 会把替换串里的 `$$` 吞成 `$` —— 这个工程踩过）。 */
   function t(key, vars) {
     let text = c(key);
     if (vars) {
@@ -40769,23 +41527,23 @@ module.exports = { createBreathFilterWire };
 },
 "src/ui/copy/attachment.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
+/*
+ * src/ui/copy/attachment.js —— **附件站**界面上每一句看得见的话（键 → 字）：完整性 / 整理 / 货架 三个面、
+ *   三档视图、货架两行、补齐与补交两个覆盖层。改附件站的文字只改这个文件。
+ *
+ * 键的格式：`attachment.<块>.<名>`；键一旦发出去**不要改**（渲染层按它取字）。规矩见 `src/ui/copy.js` 顶上那段。
+ */
 (function (module, exports, require) {
 
-  
-
-
-
-
-
-
+  /* ⚠️ 规矩（跟 `tips.js` / `icons.js` / `motion.js` 一个性质）：
+     ① 值 = 搬过来之前**原文一个字都不许改**（这几屏的文案是照她的样稿 v8 逐字对齐的）；
+     ② 带空的句子写 `{n}` 这种占位符，渲染处用 `t('键', { n })`（`c()` 只能取不带空的）；
+     ③ **同一个词在好几处出现 → 只留一份**（`attachment.common.*` / `attachment.unit.*`）——
+        改一句，几处一起变；这也是"一件事只有一处"那条规矩在文案上的样子；
+     ④ 表里**不许有反引号**、**不许有 `**`**（她截图里真看见过星号显示在界面上）；
+     ⑤ 纯连接符 / 分隔符（` · ` ` / ` `：` `、` `；`）留在渲染处 —— 它们不是"要改的话"。 */
   module.exports = Object.freeze({
-    
+    /* ── 共用：同一个词在好几处出现 → 只有一份 ───────────────────────────── */
     'attachment.common.no.owner': "未关联对话",
     'attachment.common.local.present': '本地已有',
     'attachment.common.settled': "已放弃",
@@ -40801,23 +41559,23 @@ module.exports = { createBreathFilterWire };
     'attachment.unit.bytes': '字节',
     'attachment.unit.conversations': '条对话',
 
-    
+    /* ── 顶上那两个读数格 ───────────────────────────────────────────────── */
     'attachment.metric.local': '本地',
     'attachment.metric.source': '数据来源',
-    
+    /* ⭐ 2026-10-01（第 26 批 · 差异清单 §1.2）：样稿那两格各带一句悬停解释，我们一格都没有 —— 照抄。 */
     'attachment.metric.local.title': "本地已保存文件的附件数量",
     'attachment.metric.source.title': "当前数据来源仍可获取的数量 / 最近一次正式保存纳入的数量",
 
-    
+    /* ── 那一行里的两颗主按钮（视图栏右边） ─────────────────────────────── */
     'attachment.action.repair.all': '补齐对话附件',
     'attachment.action.supplement': "手动补充 {n}",
 
-    
+    /* ── 三档视图的表头（按时间 / 按对话 / 文件库） ─────────────────────── */
     'attachment.tab.time': '按时间',
     'attachment.tab.conversation': '按对话',
     'attachment.tab.library': '文件库',
 
-    
+    /* ── 完整性面 · 中间那块（存了多少 / 下一步 / 还欠多少） ────────────── */
     'attachment.face.saved.label': '已保存附件',
     'attachment.face.can.continue': "有 {n} 件附件可以继续自动处理。点击左侧「继续保存」或「继续补齐」。",
     'attachment.face.nothing.to.continue': '当前没有适合自动继续处理的附件。',
@@ -40828,7 +41586,7 @@ module.exports = { createBreathFilterWire };
     'attachment.face.debt.unknown': "尚未检查附件。完成一次保存或点击「补齐对话附件」后，可查看结果。",
     'attachment.face.recent.task': '最近附件任务',
 
-    
+    /* ── 底部那条固定导航（三个面） ─────────────────────────────────────── */
     'attachment.nav.integrity': '完整性',
     'attachment.nav.integrity.title': '附件完整性',
     'attachment.nav.organize': '整理',
@@ -40836,17 +41594,17 @@ module.exports = { createBreathFilterWire };
     'attachment.nav.shelf': "取回",
     'attachment.nav.shelf.title': "附件取回区",
 
-    
+    /* ── 整理面（那条栏：搜索框 + 无归属） ──────────────────────────────── */
     'attachment.organize.search.placeholder': '搜索本地附件',
 
-    
+    /* ── 货架面（两行：补货 / 重建全部附件货架） ────────────────────────── */
     'attachment.shelf.restock': "补回取货入口",
     'attachment.shelf.restock.title': "按附件记录补回占位文件、清单和取回命令。取回完成后自动清理这些入口，留下附件文件，方便全选移走。",
     'attachment.shelf.rebuild.row': "重建全部附件取回入口",
     'attachment.shelf.rebuild': "重建入口",
     'attachment.shelf.rebuild.title': "根据附件记录重建 {dir} 中的占位文件、清单和取回命令。",
 
-    
+    /* ── 「当前来源不可获取」那一块（顶上那句话 + 那三颗） ──────────────── */
     'attachment.unavailable.reading': "正在读取附件记录…",
     'attachment.unavailable.checklist': "导出待找清单",
     'attachment.unavailable.abandon': '确认放弃这几件',
@@ -40857,22 +41615,22 @@ module.exports = { createBreathFilterWire };
     'attachment.unavailable.more': "其余 {n} 件见「待找清单」。",
     'attachment.unavailable.claim.one': "手动补充文件",
 
-    
+    /* ── 最近附件任务那张卡 ─────────────────────────────────────────────── */
     'attachment.task.none': '还没有最近的附件任务。',
 
-    
+    /* ── 失败附件那几行（诊断） ─────────────────────────────────────────── */
     'attachment.failure.none': '当前没有需要处理的失败附件。',
 
-    
+    /* ── 账号文件库对账那一行 ───────────────────────────────────────────── */
     'attachment.ledger.need.audit': "运行“完整检查附件记录”后，可核对当前平台文件库的附件记录是否完整。",
     'attachment.ledger.classified': "已归类",
     'attachment.ledger.unexplained': '尚未解释',
 
-    
+    /* ── 顶上那两档（已拿到的 / 未拿到的） ──────────────────────────────── */
     'attachment.scope.got': "已保存",
     'attachment.scope.miss': "待保存",
 
-    
+    /* ── 列表行里那一件（查找结果 / 不可获取明细） ──────────────────────── */
     'attachment.row.from.conversation': '来自《{title}》',
     'attachment.row.local.deleted': '本地删除',
     'attachment.row.local.absent': '本地没有',
@@ -40888,26 +41646,26 @@ module.exports = { createBreathFilterWire };
     'attachment.row.last.attempt': ' · 最后一次 {date}',
     'attachment.row.platform.file.id': "平台文件 ID:",
 
-    
+    /* ── 「查找附件」的结果列表 ─────────────────────────────────────────── */
     'attachment.find.none': '没有找到匹配附件。',
     'attachment.find.more': '还有 {n} 个，继续输入关键词缩小范围。',
 
-    
+    /* ── 补齐结果里那四笔「为什么」 ─────────────────────────────────────── */
     'attachment.reason.platform.refused': "平台拒绝下载",
     'attachment.reason.retryable.pending': "可自动重试 · 本轮尚未处理",
     'attachment.reason.source.refetch': "需重新读取来源对话",
     'attachment.reason.persistent': "连续失败 · 可手动补充或放弃",
 
-    
+    /* ── 整页（骨架 + 三个独占页的页名） ────────────────────────────────── */
     'attachment.page.subbar': '附件管理',
-    
-
+    /* ⭐ 2026-10-01（第 26 批 · 她这一轮亲拍：层头那颗照样稿）：样稿两个层的头都是一颗「‹」，
+       我们原来是「‹ 完整性」（多两个字）—— 照样稿收成一颗。 */
     'attachment.page.back.integrity': '‹',
     'attachment.page.failure.detail.title': "未保存附件明细",
     'attachment.page.supplement.title': "手动补充",
     'attachment.page.result.title': '自动补齐结果',
 
-    
+    /* ── 「附件的三个看法」那一整块 ─────────────────────────────────────── */
     'attachment.views.title': "附件统计",
     'attachment.views.no.ledger': "尚无可用的附件检查结果。请先保存对话；如已保存，可稍后重新打开此页。",
     'attachment.views.uncovered': "未检查",
@@ -40928,7 +41686,7 @@ module.exports = { createBreathFilterWire };
     'attachment.views.more.conversations': '还有 {n} 条没列出来（先看上面这些）',
     'attachment.views.no.conversations': '当前没有引用过附件的对话。',
 
-    
+    /* ── 文件库那一档的几行 ─────────────────────────────────────────────── */
     'attachment.library.local.file.library': "本地文件库：{assets} 件附件 · {contents} 份内容 · {present} 件已有文件",
     'attachment.library.conversation.refs': "对话附件：需保存 {referenced} · 已保存 {present} · 待保存 {missing} · 完成度 {rate}",
     'attachment.library.account.library': "平台文件库：已登记 {registered} 件 · 其中 {libraryOnly} 件未被对话引用",
@@ -40936,7 +41694,7 @@ module.exports = { createBreathFilterWire };
     'attachment.library.health.pointer': "可到「管理 → 检查变化」核对本地附件的文件状态；检查不联网。",
     'attachment.library.unreferenced': "没有对话引用（额外备份）：本地已有",
 
-    
+    /* ── 「文件库冗余」独占页 ───────────────────────────────────────────── */
     'attachment.redundancy.title': "额外附件备份",
     'attachment.redundancy.last.run.prefix': "上次额外附件备份：",
     'attachment.redundancy.saved': '补回 {n} 件',
@@ -40960,7 +41718,7 @@ module.exports = { createBreathFilterWire };
     'attachment.redundancy.repair.action': '补齐文件库备份',
     'attachment.redundancy.boundary': "仅尝试下载已登记、未被对话引用且本地缺失的附件；需要仍有可用来源信息。不扫描新附件，也不影响对话附件的完成度。",
 
-    
+    /* ── 「补交」那五步（步骤条） ───────────────────────────────────────── */
     'attachment.step.pending.label': "待补充",
     'attachment.step.pending.hint': "选择要补充的附件",
     'attachment.step.choose.label': '选择文件',
@@ -40972,7 +41730,7 @@ module.exports = { createBreathFilterWire };
     'attachment.step.done.label': '完成',
     'attachment.step.done.hint': "当前附件已保存，可继续补充下一件",
 
-    
+    /* ── 「补交」独占页 ─────────────────────────────────────────────────── */
     'attachment.supplement.unknown.conversation': '不知道来自哪条对话',
     'attachment.supplement.abandoned.note': "这件附件已放弃，仍可手动补充。",
     'attachment.supplement.empty': "当前没有待手动补充的附件。",
@@ -40991,9 +41749,9 @@ module.exports = { createBreathFilterWire };
     'attachment.supplement.verdict.levels': "内容一致 / 已知信息相符 / 信息不符 / 无法校验",
     'attachment.supplement.step3.title': "确认保存",
     'attachment.supplement.step3.mismatch.title': "信息不符，请确认文件",
-    
-
-
+    /* ⭐ 2026-10-01（第 26 批 · 看得见的一个错）：这一句原来住在渲染文件里，中间还带着两个 markdown 星号
+       （「不是同一份」那几个字被星号包着）—— 她截图里真看见过星号显示在界面上。
+       这一批把星号去掉（其余一个字没动），并按规矩落成表里的一条键。 */
     'attachment.supplement.step3.mismatch.note': "文件与记录中的部分信息不符，详见上一步。确认要使用这份文件后才能保存；插件会保留原校验信息和你的确认记录。",
     'attachment.supplement.step3.ok': "已知信息相符。确认后，文件将保存到 20_文件库，并记录本次补充来源。",
     'attachment.supplement.confirm.takeover': "确认使用这个文件",
@@ -41004,7 +41762,7 @@ module.exports = { createBreathFilterWire };
     'attachment.supplement.next': "补充下一件",
     'attachment.supplement.step4.empty': "当前没有待手动补充的附件。",
 
-    
+    /* ── 核对那一屏的四格 ───────────────────────────────────────────────── */
     'attachment.inspect.name': "文件名",
     'attachment.inspect.type': '类型',
     'attachment.inspect.size': '大小',
@@ -41013,7 +41771,7 @@ module.exports = { createBreathFilterWire };
     'attachment.inspect.expected': "原记录",
     'attachment.inspect.selected': "所选文件",
 
-    
+    /* ── 「自动补齐结果」独占页 ─────────────────────────────────────────── */
     'attachment.repair.row.auto': '自动补回',
     'attachment.repair.row.auto.why': "仍有可用于尝试下载的来源信息",
     'attachment.repair.row.manual': '仍需人工处理',
@@ -41053,6 +41811,19 @@ module.exports = { createBreathFilterWire };
 
 
 
+/*
+ * src/ui/copy/export.js —— **导出站**界面上每一句看得见的话（键 → 字）。改导出站的文字只改这个文件。
+ *
+ * 键的格式：`export.<块>.<名>`（键名一律**小写 ascii + 数字 + 点**，段与段之间用点 —— 别用连字符：
+ *   `tests/closure-copy-decoupling.test.js` COPY-002 按这个格式查）。键一旦发出去**不要改**（渲染层按它取字）。
+ *
+ * ⚠️ **为什么导出这一份里也有提取那一站在用的句子**（她定的规矩）：
+ *   `src/ui/stations/picker-view.js` 一个文件服务两个站（导出那一幕 / 提取那一幕），
+ *   其中**两站共用**的那些（搜索框、筛选轴的名字、读数行、清单底下那一排动作、行与空结果）
+ *   **放这一份**，提取那边引用同一个键 —— 这样"同一句话只有一处"。
+ *   只有**提取那一站自己**才出现的（「提取」那颗、人工修改那一块、包名、完成那一屏、「调整这次怎么拿」那一层）
+ *   住 `src/ui/copy/extract.js`；只有**导出那一站**才出现的（「全选并导出」、「这次怎么导」）住这一份。
+ */
 (function (module, exports, require) {
 
   module.exports = Object.freeze({
@@ -41064,9 +41835,13 @@ module.exports = { createBreathFilterWire };
 
 
 
+    // ── 搜索（清单顶上那一行；两站共用）──────────────────────────────────
+    /* ⚠️⚠️ 2026-10-01（她亲口拍的，这一程）：**「刷新对话列表」那一颗连标记一起撤了** ——
+       清单往下滑到底**真的自己加载下一页**（`loadMoreQuickCatalog` 那条哨兵 + `quick-load-sentinel`）。 */
     'export.search.placeholder': "搜索标题、ID、项目、自命名或文件夹",
     
     'export.filter.source': '对话范围',
+    // ── 筛选轴：来源 / 状态 / 时间（"呼吸式"那三格 + 三个隐藏的原生 select）──
     'export.filter.source.all': '全部对话',
     'export.filter.source.self': "自命名",
     'export.filter.source.project': '项目',
@@ -41090,14 +41865,23 @@ module.exports = { createBreathFilterWire };
     
 
 
+    // ── 清单底下那一排动作（两站共用）───────────────────────────────────
+    /* ⚠️ 2026-10-01（她亲口拍的）：`export.action.select.all`（顶上那颗「全选」）**删了** ——
+       右下角那颗主按钮空选时写的就是它（`shell.dock.select.all.and.export`，在 `copy/shell.js`）。 */
+    /* ⚠️ 这一颗**永远藏着**（`pickerShowsSaveButton()` 恒 false —— 能力挪到主按钮上了，
+       所以它那句字照旧归表；界面上现在看不见它。 */
     'export.action.save.local': '保存到本地',
     
     
 
 
+    // ── 只有导出那一幕才出现的那颗主按钮（她的原话："这次怎么导"）──────────
+    /* ⭐ 2026-10-01（她亲口拍的，这一程 · 第 2 条）：这是**"全选并导出"** ——
+       空选时这颗的字 = 这句；有选时 = `shell.dock.export.selected`（「导出已选对话」）。 */
     'export.action.save.full': "全选并保存",
     'export.output.title': "本次保存设置",
     
+    // ── 清单里的一行 / 空结果 / 生效条件（两站共用）─────────────────────
     'export.row.untitled': '未命名对话',
     'export.row.human.badge': "有本地修改",
     'export.rows.empty': '没有符合当前筛选的对话。',
@@ -41109,17 +41893,27 @@ module.exports = { createBreathFilterWire };
     
     
 
+    /* ⚠️ 2026-10-01（**她第三轮亲口撤的**）：原来这儿有两条 ——
+         （不是留着不用 —— COPY-003 明令"表里的键代码里都用了"，留着就是僵尸键）。 */
+    // ── 底下那条读数（两站共用）─────────────────────────────────────────
+    /* `{shown}` / `{total}` / `{more}` / `{sync}` 四个空由渲染层填（`t('export.readout.count', …)`）；
+       `{more}` 与 `{sync}` 是**自由文字**，按**传进来的先后**替换 —— `{sync}` 必须最后（见下）。 */
     'export.readout.count': '显示 {shown} / {total}{more} · 上次扫描 {sync}',
     'export.readout.never.synced': "尚未读取",
     
 
 
+    /* ⭐ 2026-10-01（照 v6 `.list-foot` 那一行量到的）：清单只给出一部分时，v6 会在这一行补一句
+       只在"真的还没给全"时才出现，给全了就不说。 */
     'export.readout.more': " · 目前仅加载最近一批",
     
 
 
+    /* ⚠️ 这一句是**标记里的初值**（`<strong data-selected-count>已选 0 个</strong>`）；
+       所以这一条的字是「个」不是「条」，改它之前先看清是谁在写这一格。 */
     'export.readout.selected': "已选 {n} 条",
     
+    // ── 「附件完整性」那一块（两站共用）─────────────────────────────────
     'export.attachment.not.checked': '附件完整性尚未检查',
     'export.attachment.not.checked.hint': "完成一次完整保存后，可查看本次范围内的附件检查结果。",
   });
@@ -41128,23 +41922,23 @@ module.exports = { createBreathFilterWire };
 },
 "src/ui/copy/extract.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
+/*
+ * src/ui/copy/extract.js —— **提取站**界面上每一句看得见的话（键 → 字）。改提取站的文字只改这个文件。
+ *
+ * 键的格式：`extract.<块>.<名>`（键名一律**小写 ascii + 数字 + 点**，段与段之间用点 —— 别用连字符：
+ *   `tests/closure-copy-decoupling.test.js` COPY-002 按这个格式查）。键一旦发出去**不要改**（渲染层按它取字）。
+ *
+ * ⚠️ 这里只放**提取那一站自己**才出现的话（「提取」那颗主按钮 ·「调整这次怎么拿」那一层 ·
+ *   人工修改那一块 · 包名 · 完成那一屏）。两站共用的（搜索框 / 筛选轴 / 读数行 / 行与空结果 /
+ *   清单底下那一排动作）**在 `src/ui/copy/export.js` 里**，两处引用同一个键 —— 同一句话只有一处。
+ */
 (function (module, exports, require) {
 
   module.exports = Object.freeze({
-    
+    // ── 只有提取那一幕才出现的那颗主按钮 ────────────────────────────────
     'extract.action.primary': '提取',
-    
-    
+    // ── 「调整这次怎么拿」那一层（盖满面板的那一层；只有提取这一站开得了它）──
+    /* 这一句同时是**那一层的标题**和**那颗 ▲ 角标的 title / aria-label** —— 同一句话，一个键。 */
     'extract.output.title': "本次提取设置",
     'extract.output.first.guide': "首次提取请先确认输出方式。默认位置和历史保留方式在「设置 → 对话」中设置；提取时只处理本次所选内容。",
     'extract.output.format': '格式',
@@ -41159,23 +41953,23 @@ module.exports = { createBreathFilterWire };
     'extract.output.batch.label': '每批最多文件',
     'extract.output.cancel': '取消',
     'extract.output.save.default': "设为默认输出方式",
-    
+    // ── 「检测到人工修改」那一块（在这一层里）────────────────────────────
     'extract.human.title': "包含本地修改",
     'extract.human.copy': "以下对话包含本地修改。可统一选择使用哪一版，也可以逐条设置；其余对话无需选择。",
     'extract.human.scope.composed': "全部保留本地修改",
     'extract.human.scope.platform': "全部使用平台内容",
     'extract.human.scope.per': '逐个设置',
-    
-
+    /* 清单里那一颗小 chip（`{title} · {count} 处修改`）。⚠️ 渲染层**先填 `{count}`、后填 `{title}`** ——
+       标题是自由文字，顺序反了的话"标题里正好写着 {count}"那种会被二次替换掉。 */
     'extract.human.chip': '{title} · {count} 处修改',
     'extract.human.keep.composed': "保留本地修改",
     'extract.human.keep.platform': "平台内容",
-    
+    // ── 包名那一行（也在这一层里；灰字预填）──────────────────────────────
     'extract.package.label': '包名',
     'extract.package.placeholder': 'AI对话提取',
-    
+    // ── 底下那条输出小结的**初值**（导出那一幕把这一格藏起来：它只给提取那一幕看）──
     'extract.readout.output.default': 'JSON · 不带附件 · ZIP',
-    
+    // ── 跑完那一屏（「这一批已经准备好」）────────────────────────────────
     'extract.complete.title': "本次提取已完成",
     'extract.complete.notes': "查看本次提示",
     'extract.complete.continue': '继续提取',
@@ -41192,14 +41986,22 @@ module.exports = { createBreathFilterWire };
 
 
 
+/*
+ * src/ui/copy/manage.js —— **管理站**界面上每一句看得见的话（键 → 字）：管理一级 / 本地对话 /
+ *   分类规则列表 / 规则编辑器 / 忽略记录。改管理站的文字只改这个文件。
+ *
+ * 键的格式：`manage.<块>.<名>`；键一旦发出去**不要改**（渲染层按它取字）。规矩见 `src/ui/copy.js` 顶上那段。
+ */
 (function (module, exports, require) {
 
   module.exports = Object.freeze({
 
     
+    /* ── 每一页顶上那个小标（九个二级页 + 一级 + 分类规则那一屏共用一个字） ───────── */
     'manage.page.kicker': '管理',
 
     
+    /* ── 管理一级（四件 + 待处理那一条；照总融合 v2 的 `#home`） ────────────────── */
     'manage.hub.title': '本地资料库',
     'manage.hub.check': '检查变化',
     'manage.hub.status.idle': "所有入口都只处理已经落到本地的对象。",
@@ -41210,6 +42012,7 @@ module.exports = { createBreathFilterWire };
     'manage.hub.card.pending.note': "有需要你亲自决定的变化",
 
     
+    /* ── 四件的**名字**：一级那张卡与二级那一页的页名是同一件事，共用一处 ───────── */
     'manage.conversations.title': '本地对话',
     'manage.conversations.detail.title': '对话',
     'manage.attachments.title': '附件',
@@ -41217,10 +42020,14 @@ module.exports = { createBreathFilterWire };
     'manage.pending.title': '待处理',
 
     
+    /* ── 忽略记录（照 v2 的 `#ignore`） ─────────────────────────────────────── */
     
 
 
     
+    /* ⭐ 2026-10-01（她这一轮亲拍 · 口径 5）：`manage.ignore.empty.local` / `.title` 那两条**删掉了** ——
+       v2 的 `#ignore` 空列表里什么都不写，她说那两条照 v2 删。留着键就是僵尸（`COPY-003`）。 */
+    /* ── 本地对话：两个轴（来源 / 状态） ───────────────────────────────────── */
     'manage.conversations.axis.source': "对话范围",
     'manage.conversations.axis.state': '状态',
     'manage.conversations.source.all': '全部对话',
@@ -41231,10 +42038,12 @@ module.exports = { createBreathFilterWire };
     'manage.conversations.state.recycle': '回收',
 
     
+    /* ── 本地对话：列表那一页 ──────────────────────────────────────────────── */
     'manage.conversations.search': '搜索标题或 ID',
     'manage.conversations.empty': "当前范围内没有本地对话。",
 
     
+    /* ── 本地对话：详情整页（冻结 §5、§7、§8） ────────────────────────────── */
     'manage.conversations.untitled': '未命名对话',
     'manage.conversations.head.meta': '对话 · {id} · 数据来源 {source}',
     'manage.conversations.field.location': '当前位置',
@@ -41249,6 +42058,7 @@ module.exports = { createBreathFilterWire };
     'manage.conversations.action.restore': '恢复对话',
 
     
+    /* ── 本地对话：修改分类那一页（冻结 §6；那颗按钮与那一页的页名同一句话） ─── */
     'manage.conversations.category.title': "修改自命名",
     'manage.conversations.category.search': "搜索已有自命名",
     'manage.conversations.category.current': '当前：',
@@ -41258,17 +42068,20 @@ module.exports = { createBreathFilterWire };
     'manage.conversations.category.mark': '当前',
 
     
+    /* ── 本地对话：项目档（冻结 §4） ──────────────────────────────────────── */
     'manage.conversations.projects.all': '全部项目',
     'manage.conversations.projects.count': '{count} 条对话',
     'manage.conversations.projects.empty.here': "该项目在当前状态下没有本地对话。",
     'manage.conversations.projects.empty.all': '还没有带项目归属的对话。',
 
     
+    /* ── 分类规则：列表那一屏（照 2.9.85 / v2 的 `#rules`） ────────────────── */
     'manage.rules.new': '＋ 新建',
     'manage.rules.caption': '已有规则',
     'manage.rules.empty': "还没有自命名规则。",
 
     
+    /* ── 分类规则：编辑器（三步向导；照 v2 的 `#ruleEditor`） ──────────────── */
     'manage.rules.editor.title.new': "新建自命名规则",
     'manage.rules.editor.delete': '删除规则',
     'manage.rules.editor.step.identify': '1 · 识别',
@@ -41317,28 +42130,31 @@ module.exports = { createBreathFilterWire };
     
 
 
+    /* ⭐ 2026-10-01（她这一轮亲拍 · "其余六条"之一 · 保存文案照 v2 原文）：
+       "保存修改并准备安全迁移" —— 能力一个字没丢，只是话照 v2 说）。 */
     'manage.rules.editor.save.edit': '保存修改',
     'manage.rules.editor.save.new': "保存自命名规则",
 
     
     'manage.pending.layer.title': "这些本地变化需要你确认",
     'manage.pending.pick.folder': '选择库内目标文件夹',
+    /* ── 待处理那一层（她检查变化之后一件一件往下滑的那张卡） ───────────────── */
     'manage.pending.target.ready': "目标文件夹：{value}。点击「确认整理」后，将这条对话的各格式文件移到这里。",
     'manage.pending.target.empty': "尚未选择目标文件夹。可点击「选一个文件夹」选择列表外的目录。",
 
     'manage.pair.action.choose.local': '配对并登记成规则',
     'manage.pair.action.choose.title': '选择网页命名配对',
-    'manage.pair.no.local': '本轮检查没有可配对的真实本地目录；**照样能直接登记成规则**（文件夹以后再建，建好自动归位）。',
+    'manage.pair.no.local': '本轮检查未发现可配对的本地目录；仍可直接登记为规则，待后续创建目录后将自动归位。',
     'manage.pair.no.title': '当前没有可用的网页命名候选；先执行一次「检查变化」，或继续手动登记规则。',
     'manage.pair.heading.local': '配对哪个本地文件夹',
     'manage.pair.heading.title': '选择要配对的网页命名',
-    /* [REV-2026-10-08] ②③ 网页命名的两态说明（用户 2026-10-08 锁定：候选是**本地文件夹名**）。 */
-    'manage.pair.hint': '候选是**本地文件夹的名字**（不是对话名）。选好 = 以后这类网页标题自动进那个文件夹。',
-    'manage.pair.free.hint': '没有候选也能直接登记：先写成规则，文件夹你以后再建（建好自动归位）；也可以在上面填一个已有的本地文件夹名。',
+    // [REV-2026-10-08] ②③ 网页命名的两态说明（用户 2026-10-08 锁定：候选是**本地文件夹名**）。
+    'manage.pair.hint': '下方候选为本地文件夹名称（非对话标题）。选中后，同类标题将自动归入该目录。',
+    'manage.pair.free.hint': '无候选时也可直接填写规则，待后续创建对应目录后自动归位，或在上方输入已有文件夹名。',
     'manage.pair.search': '搜索本地文件夹名',
     'manage.pair.choose.placeholder': '请选择，不会自动替你绑定',
-    /* [REV-2026-10-08] 这一条原来是 `manage.pair.hint`，与上面"候选是本地文件夹名"那句**重名**
-       （后写的会盖掉前一句）。改名 `manage.pair.save.hint`，两句都留着。 */
+    /* [REV-2026-10-08] 原来这里又叫 'manage.pair.hint'（与上一段**重名**，后写的会把"候选是本地文件夹名"
+       那句盖掉）。改名 `manage.pair.save.hint`，两句都留着。 */
     'manage.pair.save.hint': '只有最终保存规则才会建立关系；选择、返回或取消都不会写库。',
     'manage.pair.ignored.action': '选择配对并登记',
     'manage.pair.rule.helper.title': '从本轮扫描候选中选择网页命名',
@@ -41552,12 +42368,19 @@ module.exports = { createBreathFilterWire };
 
 
 
+/*
+ * src/ui/copy/shell.js —— **外壳那一层的文案**（竖栏四个站名 / 顶栏品牌与版本 / 顶栏那条短期状态栏 /
+ *   通用按钮 / 右键菜单 / 落进状态栏与提示条的话）。改这些都只改这个文件。
+ *
+ * 键的格式：`shell.<块>.<名>`；键一旦发出去**不要改**（渲染层按它取字）。规矩见 `src/ui/copy.js` 顶上那段。
+ */
 (function (module, exports, require) {
 
   module.exports = Object.freeze({
     'shell.detail.current.feedback': '本次操作反馈',
     'shell.detail.current.result': '操作结果',
     
+    /* ── 品牌 / 竖栏四站 ───────────────────────────────────────────── */
     'shell.brand.name': 'AI 对话流转',
     'shell.brand.workbench': 'AI 对话流转工作台',
     'shell.brand.launcher': '打开 AI 对话流转',
@@ -41571,6 +42394,7 @@ module.exports = { createBreathFilterWire };
     'shell.rail.hint.line': "导出：保存网页对话；提取：取出本地内容；管理：整理资料库；设置：调整保存和输出方式。",
 
     
+    /* ── 通用（外壳里多处共用同一句话）────────────────────────────── */
     'shell.common.task.attachment.repair': '附件补齐',
     'shell.common.uncategorized': '未归类',
     'shell.common.minutes.ago': '{n} 分钟前',
@@ -41584,6 +42408,7 @@ module.exports = { createBreathFilterWire };
     'shell.common.quick.local.ready': '本地可直接提取',
 
     
+    /* ── 顶栏那条短期状态栏（第一段的几条读数）────────────────────── */
     'shell.dock.count.fetched': '抓取 {n}',
     'shell.dock.count.relocated': '本地整理 {n}',
     'shell.dock.count.metadata': '元数据 {n}',
@@ -41600,11 +42425,13 @@ module.exports = { createBreathFilterWire };
     'shell.dock.attachments.pending': ' · {n} 个附件待补',
 
     
+    /* ── 管理站那几句共用的话（外壳这边也要）──────────────────────── */
     'shell.manage.source.windows': 'Windows 文件管理器目录',
     'shell.manage.source.chatgpt.title': 'ChatGPT 网页标题命名建议',
     'shell.manage.source.unknown': '数据来源不明',
 
     
+    /* ── 状态详情层（`src/ui/status-view.js` + 外壳那几处）────────── */
     'shell.detail.title': '状态详情',
     'shell.detail.reading': '正在读取状态详情…',
     'shell.detail.close': '关闭',
@@ -41695,10 +42522,14 @@ module.exports = { createBreathFilterWire };
     'shell.detail.row.orphaned': '孤立记录',
     
 
+    /* ⭐ 2026-10-01（她这一轮亲拍 · 口径 2）：管理一级那条**动态**的「上次看：…」并进这一层 ——
+       表层只念 v2 原文（「所有入口都只处理已经落到本地的对象。」），这句话在详情里照旧问得到。 */
     'shell.detail.row.last.check': '上次检查变化',
     
 
 
+    /* ⭐ 2026-10-01（§0① 灰字边界 · 她这一轮亲拍）：这一行装的是原来摆在**表层**那句
+       有引用时这一行不出现（下面那些记账行已经把话说完）。 */
     'shell.detail.row.attachment.none': '附件引用情况',
     'shell.detail.n.attachments': '{n} 个附件',
     'shell.detail.section.attachment.source': '附件来源确认',
@@ -41713,6 +42544,7 @@ module.exports = { createBreathFilterWire };
     'shell.detail.log.no.error': '没有记录错误',
 
     
+    /* ── 顶栏：资料库那一段与附件读数 ───────────────────────────── */
     'shell.dock.library.reauth': '资料库需要重新授权',
     'shell.dock.library.counts': '当前 {current} · 归档 {archived} · 回收 {recycle}',
     'shell.dock.library.named': '资料库 · {name}',
@@ -41764,6 +42596,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.repair.missing.detail': '本轮已经结束；当前已保存 {saved}/{total}。请到附件管理查看具体原因。{detail}',
 
     
+    /* ── 附件状态那几句（外壳与状态详情共用的标签）────────────────── */
     'shell.common.attachment.unverified': '附件识别待确认',
     'shell.common.attachment.complete': '附件完整',
     'shell.common.attachment.verified.empty': '当前平台返回中确认无附件',
@@ -41771,6 +42604,7 @@ module.exports = { createBreathFilterWire };
     'shell.common.attachment.unavailable': '附件当前不可完整获取',
 
     
+    /* ── 附件三视角（状态详情里那三条）──────────────────────────── */
     'shell.detail.view.conversation.title': '① 对话视角（你管的是对话）',
     'shell.detail.view.conversation.line1': '{managed} 个受管理对话中，{withAttachments} 个引用过附件（{complete} 个已拿全）',
     'shell.detail.view.conversation.line2': '引用 {referenced} 个附件 · 已拿到 {present} · 仍缺 {missing}',
@@ -41783,10 +42617,12 @@ module.exports = { createBreathFilterWire };
     'shell.detail.view.local.line2': '已无任何受管理对话引用的孤儿 {n} 个（只进资产审计，不算缺口）',
 
     
+    /* ── 管理站那几句共用的话（续）──────────────────────────────── */
     'shell.manage.ignore.this.kind': '以后忽略这一类',
     'shell.manage.no.delimiter': '无连接符',
 
     
+    /* ── 顶栏那条短期状态栏（壳里那份初始标记用的字）────────────── */
     "shell.output.defaults.title": "默认输出方式",
     "shell.output.once.title": "本次提取设置",
     "shell.output.defaults.save": "保存默认输出方式",
@@ -41832,11 +42668,12 @@ module.exports = { createBreathFilterWire };
 
 
 
+    /* ⚠️⚠️ 2026-10-01（这一程 · **量出来的真 bug**，写在这儿免得再犯）：
+         **跑任务那条带空的话**是 `shell.dock.progress.attachment.named`（只给 `t()` 用）。
+          混了必有一处拿到没填空的原文。 */
     'shell.dock.progress.attachment': '附件位置',
     'shell.dock.pause.exit': '暂停并退出',
     'shell.dock.action.pending': '待选择',
-    
-    
     'shell.dock.dismiss': '✕',
     'shell.dock.dismiss.title': "知道了，收起这条提示（出错和要你拿主意的结果会一直留着，直到你按这里）",
     'shell.dock.budget.custom.minutes': '自定义分钟',
@@ -41856,6 +42693,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.plan.note': '先选择本轮保存对象和时间；系统只把预算当作停止领取新任务的边界，未完成项会顺延。',
 
     
+    /* ── 通用按钮（多处共用）────────────────────────────────────── */
     'shell.common.cancel': '取消',
     'shell.common.confirm.start': '确认并开始',
     'shell.common.task.full.audit': "完整检查附件记录",
@@ -41870,10 +42708,11 @@ module.exports = { createBreathFilterWire };
     
     'shell.manage.confirm.organize': '按预览整理这条对话',
     'shell.manage.preview.organize': '预览各格式的存放位置',
-    /* [REV-2026-10-08] ① 落点矛盾的主按钮（用户 2026-10-08 锁定原话）：
-       "主按钮=**所有层一起归到这个文件夹**（缺层补齐）"；下拉里是**文件夹名**。 */
+    // [REV-2026-10-08] ① 落点矛盾的主按钮（用户 2026-10-08 锁定原话）：
+    //   "主按钮=**所有层一起归到这个文件夹**（缺层补齐）"；下拉里是**文件夹名**。
     'shell.manage.pending.merge.all.layers': '都归到这个文件夹',
     'shell.manage.pending.pick.folder.by.name': '选一个分类文件夹（这条对话以后住哪）',
+    /* ── 待处理那几张卡上的动作与结果 ───────────────────────────── */
     /* [REV-2026-10-08] 用户定（准绳 9）：不要「看下一条」按钮 → 改成滚轮翻页，右下角一行小字。 */
     'shell.manage.pending.wheel.hint': '滑动滚轮 下一条 / 上一条',
     'shell.manage.later': '稍后处理',
@@ -41896,6 +42735,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.op.label': '操作',
 
     
+    /* ── 后台任务那一条（停靠条 / 环里那颗 ▶）────────────────────── */
     'shell.dock.recent.task': '最近任务',
     'shell.dock.resume.repair': '继续补齐',
     'shell.dock.view.attachments': '查看附件',
@@ -41953,9 +42793,11 @@ module.exports = { createBreathFilterWire };
     'shell.dock.task.running.wait.close': "任务进行中，结束后可关闭此页",
 
     
+    /* ── 状态详情层（续）────────────────────────────────────────── */
     'shell.detail.log.path': '日志保存在：',
 
     
+    /* ── 选库那一刻：检查 / 接手 / 升级 / 迁移 ───────────────────── */
     'shell.dock.checking.library': '正在检查这个资料库…',
     'shell.dock.checking.library.detail': '只读检查，不会动任何文件。',
     'shell.dock.library.no.upgrade': '这个资料库不需要额外处理。',
@@ -41988,6 +42830,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.takeover.new.directory': '另存为新目录再接管',
 
     
+    /* ── 「这次怎么导」与完整导出那一趟 ─────────────────────────── */
     'shell.common.conversations': '对话',
     'shell.common.attachments': '附件',
     'shell.common.full.export': '完整导出',
@@ -42012,6 +42855,8 @@ module.exports = { createBreathFilterWire };
 
 
 
+    /* ⚠️ 2026-10-01（这一程）：键名从 `shell.dock.progress.attachment` 改成
+       ⚠️ 渲染层/接线层只写这个新键名；老键名**别再拿回来写带空的句子**。 */
     'shell.dock.progress.attachment.named': '附件 {position}/{total}{filename}',
     'shell.dock.progress.filename': ' · {name}',
     'shell.dock.submitted.detail': '已提交内容不会因暂停重做；未完成项会继续顺延。',
@@ -42029,6 +42874,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.progress.title': ' · {name}',
 
     
+    /* ── 附件货架：补货 / 重建 ───────────────────────────────────── */
     'shell.dock.busy.restock': "现在有别的任务在跑，等它结束再点「立即补回取货入口」",
     'shell.dock.restock.now': "立即补回取货入口",
     'shell.dock.restock.checking': "正在检查哪些附件取回区缺货…",
@@ -42059,6 +42905,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.restock.checking.short': "正在检查附件取回区…",
 
     
+    /* ── 平台拿不到的附件那一块 ─────────────────────────────────── */
     'shell.dock.last.action': '上一次我做了：{message}',
     'shell.dock.abandoned.count': '已确认放弃 {n} 件{when}',
     'shell.dock.abandoned.when': '（最近 {date}）',
@@ -42072,7 +42919,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.closed.detail': "已记录放弃决定，无需继续处理。附件记录保留，可在附件管理中取消放弃或手动补充。",
     'shell.dock.restore.one': '重新补回这一件',
     'shell.dock.restoring.one': '正在把这一件放回…',
-    'shell.dock.row.unclear': '这一行没有说清是哪一件，先不动它',
+    'shell.dock.row.unclear': '该条目信息不完整，暂不处理',
     'shell.dock.restored': '已放回',
     'shell.dock.restored.detail': "已取消本地删除标记。下次保存或点击「补齐对话附件」时，将尝试重新下载。",
     'shell.dock.row.restored': '已放回 · 待下次保存',
@@ -42089,6 +42936,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.list.read.failed': '读不到这张单子：{message}',
 
     
+    /* ── 管理一级那两句 + 附件管理入口 ─────────────────────────── */
     'shell.manage.last.check': '上次看：{when} · {pending}',
     'shell.manage.never.checked': '还没看过',
     'shell.manage.pending.decide': '有 {n} 件要你决定',
@@ -42099,6 +42947,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.enter.attachment.manage': '进入附件管理',
 
     
+    /* ── 本地对话那一行显示的三档（盘上的目录名不在这里）────────── */
     'shell.manage.state.archive': '归档',
     'shell.manage.state.recycle': '回收',
     'shell.manage.state.current': '当前',
@@ -42109,6 +42958,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.suffix.conversations': ' 条对话',
 
     
+    /* ── 库的主轴 ───────────────────────────────────────────────── */
     'shell.manage.axis.unavailable': '这个库还没接手（先去选资料库），主视图设置暂时读不到。',
     'shell.manage.axis.project.now': "当前主视图：项目。项目在外层，普通对话放在 10_自命名。",
     'shell.manage.axis.self.now': "当前主视图：自命名。自命名在外层，项目放在 10_项目。",
@@ -42130,12 +42980,14 @@ module.exports = { createBreathFilterWire };
     'shell.manage.axis.honest.note': "注意：插件不能直接操作本地文件管理器，所以调换主视图可能会出一些 bug（搬不干净、留下残留）。这个功能试过很多次补救，效果始终不够好 —— 要让它稳定，得等到软件端才行。",
 
     
+    /* ── 规则列表 ───────────────────────────────────────────────── */
     'shell.manage.new.rule': "＋ 新建自命名",
     'shell.manage.new.rule.from.scratch': "新建空白自命名规则",
     'shell.manage.delimiter.space': '空格',
     'shell.manage.delimiter.none': '无连接',
 
     
+    /* ── 检查更新 / 诊断包（设置那两格）──────────────────────────── */
     'shell.feedback.update.checking': '正在检查…',
     'shell.feedback.update.connecting': '正在连 GitHub 看有没有新版…',
     'shell.feedback.update.not.found': '这次没查到。',
@@ -42148,10 +43000,12 @@ module.exports = { createBreathFilterWire };
     'shell.feedback.diagnostic.failed': '诊断包没生成：{message}',
 
     
+    /* ── 通用按钮（续）──────────────────────────────────────────── */
     'shell.common.clear': '清除',
     'shell.common.select.all': '全部选择',
 
     
+    /* ── 存哪几层那一格 / 设置里那几格 ───────────────────────────── */
     'shell.set.layers.unavailable': "这个库还没接手（先去选资料库），保存格式暂时读不到。",
     'shell.set.layers.need.one.hint': "请至少启用一种格式。00_原始始终保留，其他格式按选择顺序编号。",
     'shell.set.layers.now': '现在就是这样：{lines}。点「保存」才动盘；盘上不用动的话它会直接告诉你。',
@@ -42185,10 +43039,10 @@ module.exports = { createBreathFilterWire };
     'shell.set.output.read.failed': '读不到输出位置：{message}',
     'shell.set.output.changed': '输出位置默认改成「{name}」',
     'shell.set.output.changed.detail': "后续提取默认使用此位置。可在「设置 → 对话 → 输出位置」更改。",
-    'shell.set.attach.sweep.done': '已收摊 {removed} 个真文件，回到预览状态（保留占位、清单、取回命令）',
-  'shell.set.attach.sweep.none': '取回区里没有需要收的真文件，已经是预览状态',
-  'shell.set.attach.sweep.failed': '收摊没做完：{message}',
-  'shell.set.attach.sweep.saved': '自动收摊设置已保存',
+    'shell.set.attach.sweep.done': '已清理 {removed} 个临时附件文件，恢复预览状态（保留清单与取回脚本）',
+  'shell.set.attach.sweep.none': '取回区里没有需要清理的临时文件，已是预览状态',
+  'shell.set.attach.sweep.failed': '取回区清理未完成：{message}',
+  'shell.set.attach.sweep.saved': '自动清理取回区设置已保存',
   'shell.set.attach.naming.saved': '附件命名方式已保存',
     'shell.set.attach.naming.save': '保存附件命名方式',
     'shell.set.history.kept': '提取历史保留：已设置',
@@ -42200,6 +43054,7 @@ module.exports = { createBreathFilterWire };
     'shell.set.attach.change.label': '改「保存附件」',
 
     
+    /* ── 附件站那几颗下一步动作 ─────────────────────────────────── */
     'shell.attachment.action.retry': '下次继续重试',
     'shell.attachment.action.refresh.source': "重新读取对应 对话",
     'shell.attachment.action.wait.source': '等待数据来源重新可用',
@@ -42238,6 +43093,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.delimiter.none.bracket': '[无连接符]',
 
     
+    /* ── 规则编辑器 / 规则保存与删除 ─────────────────────────────── */
     'shell.manage.rule.preview.blocked': '尚不能预览：命名标记可使用英文/数字快捷码（1—32 位）或中文（1—16 字），并且一级文件夹不能为空',
     'shell.manage.rule.preview.name': '{对话名称}',
     'shell.manage.rule.preview.example': '{field}{conn}某个对话__8f31.json',
@@ -42255,7 +43111,8 @@ module.exports = { createBreathFilterWire };
     'shell.manage.rule.deleted': "自命名规则已删除",
 
     
-    'shell.manage.pick.category.first': "先挑一个已有的自命名，再点「确认位置」。",
+    /* ── 本地对话：详情与修改分类 ───────────────────────────────── */
+    'shell.manage.pick.category.first': "请先选择一个已有自命名分类，再点击「确认位置」。",
     'shell.manage.already.in.folder': '这条对话本来就在「{folder}」里，没有要改的。',
     'shell.manage.moving.conversation': '移动对话…',
     'shell.manage.position.updated': '位置已更新：{folder}',
@@ -42276,6 +43133,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.change.category': '改为 {name}',
 
     
+    /* ── 检查变化 / 待处理那几张卡 ──────────────────────────────── */
     'shell.manage.check.changes': '检查变化',
     'shell.manage.checking.changes': "正在检查本地变化…",
     'shell.manage.checking.changes.detail': "会检查对话的位置、本地修改和附件；这一步比普通同步更彻底。",
@@ -42302,23 +43160,24 @@ module.exports = { createBreathFilterWire };
     'shell.manage.change.handled': '本次变化已处理完成',
 
     
+    /* ── 待处理那几张卡的说明 ───────────────────────────────────── */
     /* [REV-2026-10-08] ① 落点矛盾（用户 2026-10-08 锁定）：**各层**分别落在不同文件夹 → 选**一个分类文件夹**。
        注意点（用户原话）：**不是**"固定四层"，**不是**"选格式"；下拉里是**文件夹名**。 */
-    'shell.manage.pending.split.vector': "这条对话的**各层**文件被放在了好几个不同的文件夹里（比如 JSON 在 A 夹、Markdown 在 B 夹、附件在 C 夹）—— 它只能住一个地方。请选一个分类文件夹，主按钮会把**所有层一起**归过去（缺的层按规则补齐）；只动位置，不动内容。",
-    /* [REV-2026-10-08] 用户 2026-10-08 锁定：`uncertain` / `repair` **不进待处理**（都已改 auto）。
-       这两条文案只作为口径留档，界面上不再有引用点。 */
+    'shell.manage.pending.split.vector': "这条对话的不同格式文件分散在多个文件夹中（例如 JSON 与 Markdown 不在同一目录）。请选择一个目标分类文件夹，点击主按钮统一归位；仅调整位置，不改动内容。",
+    // [REV-2026-10-08] 用户 2026-10-08 锁定：`uncertain` / `repair` **不进待处理**（都已改 auto）。
+    //   这两条文案只作为口径留档，界面上不再有引用点。
     'shell.manage.pending.uncertain': "（已改自动）定位不确定不存在：没项目 → 去自命名；没分类 → 直接进「未归类」。",
     'shell.manage.pending.conversation': '对话：{name}',
     'shell.manage.pending.repair': "（已改自动）账本与盘上不符：插件按盘上事实自己修 + 记一笔账，不问你。",
-    /* [REV-2026-10-08] 附件侧没有"要她拍板"的事 → 这条文案不再有引用点。 */
+    // [REV-2026-10-08] 附件侧没有"要她拍板"的事 → 这条文案不再有引用点。
     'shell.manage.pending.attachment.issue': '（已改自动）附件读不出来 / 多候选：自动记账，不弹卡。',
     'shell.manage.pending.remote.title': '网页标题 · {label}',
-    /* [REV-2026-10-08] ②③ 网页新命名：候选是**本地文件夹名**（不是对话名）。
-       有候选 = 配对并登记；没候选 = 直接登记（按钮不灰，文件夹以后自建、建好自动归位）。
-       忽略一律是「这次不处理」。 */
-    'shell.manage.pending.remote.title.copy': "网页侧出现没登记过的标题格式（有 {n} 条对话在用，例如「{example}」）。下面列的是**本地文件夹名**：选一个 = 配对并登记成规则，以后这类标题自动进那个文件夹；没有候选也能直接登记（文件夹以后自建，建好自动归位）。不处理就点「忽略（这次不处理）」，下次检查还会问。",
+    // [REV-2026-10-08] ②③ 网页新命名：候选是**本地文件夹名**（不是对话名）。
+    //   有候选 = 配对并登记；没候选 = 直接登记（按钮不灰，文件夹以后自建、建好自动归位）。
+    //   忽略一律是「这次不处理」。
+    'shell.manage.pending.remote.title.copy': "网页端出现未登记的新标题格式（共 {n} 条对话，例如「{example}」）。下方列出的是本地文件夹名称：选中后将配对并登记为规则，后续同类标题会自动归入该目录；无候选时也可直接登记，待创建目录后自动归位。暂不处理可点击「忽略（这次不处理）」。",
     'shell.manage.pending.upgrade.copy': '检测到这是老版本建的资料库。请选一种接过来的方式；在你选之前不会动任何文件。',
-    /* [REV-2026-10-08] 下面三条（新目录 / 空目录）**已改 auto、不再出卡**，只作口径留档。 */
+    // [REV-2026-10-08] 下面三条（新目录 / 空目录）**已改 auto、不再出卡**，只作口径留档。
     'shell.manage.pending.new.folder': '新目录 · {name}',
     'shell.manage.pending.new.folder.copy': "新建目录 = 新增向量，已自动收掉（不再询问登记还是忽略）。",
     'shell.manage.pending.empty.folder': '空目录 · {name}',
@@ -42331,6 +43190,10 @@ module.exports = { createBreathFilterWire };
 
 
 
+    /* ── 导出站：清单读数与底部动作条 / 排队 ───────────────────── */
+    /* ⚠️ 2026-10-01（她亲口拍的，这一程）：`shell.common.select.all.short`（顶上那颗「全选」的字）
+       **删了** —— 那颗连标记一起撤掉（理由：「一个都不选就是完整导出，所以『全选』多余」）。
+       那一颗翻名字用的，跟导出站这颗不是一回事，别跟着一起删。 */
     'shell.dock.all.projects': '全部项目',
     'shell.dock.current.project.prefix': "当前 项目 · ",
     'shell.dock.project.unavailable.option': "项目 暂不可用 · 仍可使用全部对话",
@@ -42377,6 +43240,9 @@ module.exports = { createBreathFilterWire };
 
 
     
+    /* ⚠️ 2026-10-01（她亲口拍的，这一程）：`shell.dock.cleared.this.screen` /
+       那颗已经连标记一起撤掉（那两句只在它那个 click 里出现，留着就是僵尸键）。 */
+    /* ── 呼吸式筛选那三档的选项名 ───────────────────────────────── */
     'shell.filter.current.archive': '当前 + 归档',
     'shell.filter.archive.only': '仅归档',
     'shell.filter.all.time': '全部时间',
@@ -42387,6 +43253,7 @@ module.exports = { createBreathFilterWire };
     'shell.filter.custom.end': '结束日期',
 
     
+    /* ── 提取站：包名 / 没有层 / 准备 / 产出 / 完成 ─────────────── */
     'shell.extract.package.name': 'AI对话提取_{scope}_{time}_{count}个_{day}',
     'shell.extract.no.layer.quick': "尚未启用保存格式，请到「设置 → 对话 → 保存格式」选择至少一种。",
     'shell.extract.no.layer.extract': "请选择要提取的格式：JSON、Markdown、Word 或 PDF。",
@@ -42434,6 +43301,8 @@ module.exports = { createBreathFilterWire };
 
 
 
+    /* ⚠️ 2026-10-01（§0① 灰字边界 · 她这一轮亲拍）：这一句原来是**两句拼在一起**——
+       （`src/ui/tips.js` 的 `export.search.paste`，挂在搜索框上）。表层不再摆那半句。 */
     'shell.extract.empty.none': '还没有可提取的对话。',
     'shell.extract.foreign.more': ' 等 {n} 项',
     'shell.extract.confirm.foreign': "提取入口中发现未登记的文件：{names}{more}。",
@@ -42444,20 +43313,20 @@ module.exports = { createBreathFilterWire };
 },
 "src/ui/html.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
+/*
+ * src/ui/html.js —— 拼界面字符串用的纯工具（**只有这一处**）
+ *
+ * ⚠️ 2026-10-01（《UI与功能解耦方案》第②道缝）：渲染层是**纯函数** ——
+ *   读数据、拼字符串，不许碰 DOM、不许挂事件、不许调控制器。
+ *   所以"把用户数据转义成能安全放进 HTML 的文本"这件事也得有个不碰 DOM 的家 —— 就是这里。
+ *
+ * 解耦前 esc 长在 browser-app.js（那个 290 KB 的壳）里；
+ * 现在**一份实现、两处用**（外壳 + 每一站的渲染文件都 require 它），别再各抄一份。
+ */
 (function (module, exports, require) {
 
-  
-
+  /* 把任意值转成"能安全放进 HTML 的一段文本"。
+     ⚠️ 五个字符都要转：& < > " '（少转一个引号，属性里就能被她自己的对话标题逃出去）。 */
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   }
@@ -42468,54 +43337,54 @@ module.exports = { createBreathFilterWire };
 },
 "src/ui/icons.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/*
+ * src/ui/icons.js —— **图标就这一处**（她 2026-10-01 三条硬要求的第②条：
+ *   「**颜色、图标还有那个灰字必须得解耦**，因为到时候这个**还要去换的**」）。
+ *
+ * 现状（2026-10-01 第 7 轮量过）：内联 `<svg>` 一共 **8 处** ——
+ *   `src/runtime/browser-app.js` **7 处**（竖栏四个站的图标 4 + 进度环 3）·
+ *   `src/ui/stations/attachment-view.js` **1 处**（附件底部三个面，它自己有一张私表）。
+ * → 这一份把上面这些收成**一张表**：换图标只改这里一个文件。
+ *
+ * 怎么用（渲染层只写**键**）：
+ *   const { icon, progressRing } = require('../icons');
+ *   icon('station-export')            → `<svg viewBox="0 0 24 24" …><path …/></svg>`
+ *   progressRing('export')            → 那一圈进度环（带 `data-ring="export"`）
+ *
+ * ⚠️ 三条规矩：
+ *   ① 这一层**只管长相**（一串标记），不碰状态、不挂事件（守卫 SEAM-001 那一套同样管它）；
+ *   ② 图标表里**只放路径**（`<path>` / `<circle>` 这些），**不写外层的 `<svg …>`** ——
+ *      外层那圈属性由 `icon()` 统一加（这样"换一套图标"时不必每条都抄一遍属性）；
+ *   ③ 键一旦发出去**不要改**（渲染层按它取图标）；键写错**当场抛**（不许静默给空 ——
+ *      那样界面上就是一个看不见的空洞，还没人知道，跟 `tips.js` 那条一个道理）。
+ */
 (function (module, exports, require) {
 
-  
+  /* 竖栏四个站 + 附件底部三个面。路径都照**原来内联的那一份逐字搬过来**（这次只搬不改）。 */
   const ICONS = Object.freeze({
-    
+    // ── 竖栏（原来在 `browser-app.js` 的 `.station-rail` 里）────────────────────
     'station-export': '<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>',
     'station-extract': '<path d="M12 21V9m0 0l-4 4m4-4l4 4M4 7V5a2 2 0 012-2h12a2 2 0 012 2v2"/>',
     'station-manage': '<path d="M6 4v6m0 4v6M12 4v10m0 4v2M18 4v2m0 4v10"/><circle cx="6" cy="12" r="2"/><circle cx="12" cy="16" r="2"/><circle cx="18" cy="8" r="2"/>',
     'station-set': '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
-    
+    // ── 附件站底部三个面（原来在 `attachment-view.js` 里那张私表）────────────────
     'face-integrity': '<path d="M5 12l4 4L19 6"/>',
     'face-organize': '<path d="M4 7h16M7 12h10M9 17h6"/>',
     'face-shelf': '<path d="M4 5h16v5H4zM4 14h16v5H4z"/>',
   });
 
-  
-
+  /* 那一圈"进度环"（竖栏上跑任务时转的那个）—— 它是**控件**不是图标，所以单拎出来一个函数。
+     ⚠️ 它比图标少一层 stroke 属性（描边走 CSS）；`data-ring` 挂在**外面那个 `<i>`** 上（接线锚点），不在这儿。 */
   function progressRing() {
     return '<svg viewBox="0 0 24 24" aria-hidden="true">'
       + '<circle class="ring-track" cx="12" cy="12" r="9" pathLength="100"/>'
       + '<circle class="ring-arc" cx="12" cy="12" r="9" pathLength="100"/></svg>';
   }
 
-  
-
-
-
+  /* 那套图标的外层属性**只有这一处** —— 换一套图标时不必每条都抄属性。
+     ⚠️ `extra` 是给调用点补属性的（例：竖栏那几颗要 `aria-hidden="true"`，附件底部那三颗原来没有）
+     —— 这样**搬过来之后渲染出来的标记与搬之前逐字节相同**，不顺手改长相。
+     ⚠️ 每个图标自己的描边粗细也收在表里（设置那颗原来是 1.7，其余 1.8）—— 别在调用点写死。 */
   const ICON_STROKE_WIDTH = Object.freeze({ 'station-set': '1.7' });
 
   function icon(name, extra) {
@@ -42598,22 +43467,57 @@ module.exports = { createIdleMaintenance };
 
 
 
+/*
+ * src/ui/motion.js —— **动画就这一处**（她 2026-10-01 的话：
+ *   「这个动画现在也无所谓，懂吗？**动画也要单独独立出来**，到时候我会做这个动画的统一设计」）。
+ *
+ * 这里面有两样东西（都只在这一个文件里定义）：
+ *   ① `MOTIONS`   —— **关键帧动画**（`@keyframes` + 每条动画的时长/缓动/填充 + "它管哪儿"）；
+ *   ② `TRANSITIONS` —— **过渡**（`transition:` 那一条：哪几个属性、各动多久、用什么缓动 + "它管哪儿"）。
+ *
+ * 抽之前是什么样：
+ *   · 关键帧：**10 段 `@keyframes` 散在两个文件里**（外壳 `browser-app.js` 2 段 + 设置站 `set-view.js` 8 段），
+ *     还有一处跨站的：导出/提取站用的 `sourceDetailIn`，关键帧却定义在外壳里；
+ *   · 过渡：**30 处 `transition:` 散在 6 个文件里**（外壳 14 · 设置站 9 · 导出提取 3 · 管理 2 · 附件 1 · 气泡 1）。
+ *
+ * 抽之后：各处只写**名字** ——
+ *   渲染层：`animation:${motion.anim('setTurnFwd')}` · `transition:${motion.trans('setBook')}`
+ *   外壳：`${motion.styles[0]}` 把关键帧那一段装进 CSS。
+ *
+ * ⚠️ 四条规矩：
+ *   ① `MOTIONS[k].shorthand` / `trans(k)` **逐字**等于抽之前那个声明值 ——
+ *      搬这一趟**不许顺手改动画**（她会另做统一设计）；
+ *   ② 这一层只管"动起来长什么样"，**不碰状态、不挂事件**（跟 `icons.js` / `tips.js` 一个性质）；
+ *   ③ 表里的键一旦发出去不要改；用了不存在的键**当场抛**
+ *      （静默不动 = 界面上"点了一下没反应"）；
+ *   ④ `MOTIONS` 表里**不许有僵尸**（定义了没人用）—— `MOTION-002` 盯着；`TRANSITIONS` 同理（`MOTION-005`）。
+ *
+ * ⚠️ **不在这一层里的两种 `transition`（故意的）**：
+ *   · `.set-dial.dragging .set-dial-track{transition:none}` —— 那是"拖的时候别动"，不是一条动画；
+ *   · `@media (prefers-reduced-motion){*{transition:none!important;animation:none!important}}` —— 那是开关。
+ *   两条都留在原地，理由写在这儿（免得下一段对话以为是漏抽的）。
+ *
+ * ⭐ 以后做"统一设计"时：改时长/缓动只改下面两张表里的数字，**渲染层一个字都不用动**。
+ */
 (function (module, exports, require) {
 
   const MOTIONS = Object.freeze({
     
+    // ── 一直在转的（竖栏 + 状态栏那个进度环）──────────────────────────────
     spin: {
       shorthand: 'spin .8s linear infinite', duration: '.8s', easing: 'linear', fill: 'infinite',
       where: '进度环转圈（正在跑任务时）',
       keyframes: '@keyframes spin{to{transform:rotate(360deg)}}',
     },
     
+    // ── 导出/提取那一站：来源三档那一格展开 ───────────────────────────────
     sourceDetailIn: {
       shorthand: 'sourceDetailIn .18s ease both', duration: '.18s', easing: 'ease', fill: 'both',
       where: '导出/提取：来源那一格摊开的淡入（关键帧原来长在外壳里 —— 跨站地盘）',
       keyframes: '@keyframes sourceDetailIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}',
     },
     
+    // ── 设置站便签本：抽屉进出 + 真翻页 + 到头"顶一下" ────────────────────
     setSheetIn: {
       shorthand: 'setSheetIn .22s ease both', duration: '.22s', easing: 'ease', fill: 'both',
       where: '设置站：便签纸摊开',
@@ -42659,8 +43563,11 @@ module.exports = { createIdleMaintenance };
   
 
 
+  /* ── 过渡（`transition:`）—— 一条 = 一个"哪几个属性动多久"的组合 ──────────────
+     ⚠️ 这样拼出来的**逐字等于原来那一行**（`MOTION-006` 逐个对）；以后改动画只动这里的数字。 */
   const TRANSITIONS = Object.freeze({
     
+    // ── 外壳 ──────────────────────────────────────────────────────────
     launcher: { where: '招手按钮：悬停/按下那一下', parts: [['transform', '.2s', 'ease']] },
     panelResize: { where: '整个面板：任务栏展开/收起时的高度变化', parts: [['height', '.58s', 'var(--camera)'], ['opacity', '.18s', 'ease'], ['transform', '.28s', 'var(--camera)']] },
     progressFill: { where: '进度条那一条：宽度跟着走', parts: [['width', '.18s', 'ease']] },
@@ -42678,13 +43585,17 @@ module.exports = { createIdleMaintenance };
     
     faceTab: { where: '切换完整性、整理和附件取回区。', parts: [['background', '.16s', 'ease'], ['color', '.16s', 'ease'], ['border-color', '.16s', 'ease']] },
     
+    // ── 附件站 ────────────────────────────────────────────────────────
+    // ── 管理站 ────────────────────────────────────────────────────────
     manageLifted: { where: '管理一级：被抬起来的那张卡', parts: [['left', '.34s', 'var(--camera)'], ['top', '.34s', 'var(--camera)'], ['width', '.34s', 'var(--camera)'], ['height', '.34s', 'var(--camera)'], ['border-radius', '.28s', 'var(--camera)']] },
     pendingLayer: { where: '「待处理」收件盘那一层：淡入', parts: [['opacity', '.18s', 'ease']] },
     
+    // ── 导出 / 提取站 ─────────────────────────────────────────────────
     brushFocus: { where: '刷选时那个聚焦框', parts: [['opacity', '.12s', 'ease']] },
     outputInspector: { where: '「调整这次怎么拿」那一整层：淡入', parts: [['opacity', '.18s', 'ease']] },
     completion: { where: '提取完成那一屏：淡入与位移', parts: [['opacity', '.18s', 'ease'], ['transform', '.25s', 'var(--ease)']] },
     
+    // ── 设置站便签本 ──────────────────────────────────────────────────
     setBook: { where: '书架上那一本：悬停抬起来', parts: [['transform', '.18s', 'ease'], ['box-shadow', '.18s', 'ease']] },
     setBookPick: { where: '点开那一拍：那张卡先明显放大抬起来', parts: [['transform', '.14s', 'ease'], ['box-shadow', '.14s', 'ease']] },
     setEdge: { where: '翻开后左右两条"翻页热区"：露出来', parts: [['opacity', '.18s', 'ease'], ['background', '.18s', 'ease']] },
@@ -42693,10 +43604,12 @@ module.exports = { createIdleMaintenance };
     setDialItem: { where: '轮盘上的书签（`.set-dseg`）', parts: [['color', '.22s', 'ease'], ['transform', '.22s', 'ease'], ['opacity', '.22s', 'ease']] },
     setButton: { where: '设置站里那一排动作按钮（`.btn`）', parts: [['background', '.15s', 'ease'], ['border-color', '.15s', 'ease']] },
     
+    // ── 悬停气泡（灰字那一套）─────────────────────────────────────────
     tipBubble: { where: '悬停说明那个气泡：淡入 + 上浮一点点', parts: [['opacity', '.14s', 'ease'], ['transform', '.14s', 'ease']] },
   });
 
   
+  /* 各处写 `motion.anim('setTurnFwd')` —— 名字写错**当场抛**（别静默不动）。 */
   function anim(name) {
     const m = MOTIONS[name];
     if (!m) throw new Error('motion.js 里没有这个动画：' + name);
@@ -42704,6 +43617,7 @@ module.exports = { createIdleMaintenance };
   }
 
   
+  /* 各处写 `motion.trans('setBook')` —— 同样，名字写错当场抛。 */
   function trans(name) {
     const t = TRANSITIONS[name];
     if (!t) throw new Error('motion.js 里没有这个过渡：' + name);
@@ -42711,6 +43625,7 @@ module.exports = { createIdleMaintenance };
   }
 
   
+  /* 关键帧那一段（外壳按**一个段**装进去）—— 顺序不影响层叠（`@keyframes` 没有特异性）。 */
   const styles = Object.freeze([Object.keys(MOTIONS).map((k) => MOTIONS[k].keyframes).join('\n')]);
 
   module.exports = { MOTIONS, TRANSITIONS, anim, trans, styles };
@@ -43074,26 +43989,26 @@ const {verificationLevelLabel}=require('../status-view');
 
 'use strict';
 
-
-
-
-
-
-
-
-
+/* ══ 附件那一站的**三个独占页**（冻结 §H：自动补齐结果 / 文件库冗余 / 补交步骤工作区）══════════
+   ⚠️ 2026-10-01（第㉝批）从 `attachment-view.js` **整段搬到这里** —— 那一份到了 511 行、
+      撞上 400 那条线（"一站一个渲染文件"）。搬的是**标记**，一个字节都没改。
+   ⚠️ 分法：**三个面**（完整性 / 整理 / 货架）留在 `attachment-view.js`，
+      **三个独占页**在这一份 —— 前者是"站在哪儿"，后者是"进去做一件事"，两件事本来就不同。
+   ⚠️ 这一页自己的那几段 CSS **还在 `attachment-view.js`**（它的 `styles` 段与外壳占位符一一对应，
+      位置不能挪），所以这一份 `styles` 是空的：**长相在一份、标记在另一份**。
+   ⚠️ 只 require 叶子工具 `esc`；不许 require 回 `attachment-view`（会绕成圈）。 */
 
 const { esc } = require('../html');
-
-
+/* ⭐ 文案表（她 2026-10-01：「只要是文字的，全部都给我解耦」）—— 渲染层**只写键，不写整句**。
+   改字只改 `src/ui/copy/attachment.js`（键的规矩见 `src/ui/copy.js` 顶上那段）。 */
 const { c, t } = require('../copy');
 
-  
-
-
-
-
-
+  /* ── 「文件库冗余」**独占页**（冻结 §H + §A3 六件事 + §E2）。
+     ⭐ 这一页最要紧的一句是**它是副账**（§J 第 3 条：「主账 vs 冗余 —— 孤儿缺失不拖低 Conversation 完整率」）：
+        两本账**分开统计、不许相加** —— 混进主账的话，她看到的"还缺 N 件"永远还不清。
+     ⚠️ 八个数字全部来自 `fileLibraryRedundancy`（一处判据，已经算好放在 `viewsModel.library` 上）——
+        这一页只念，不重新读台账（那在几千件的大库上是另一个量级）。
+     ⚠️ 动作走 `repairOrphanBackups()`：账轴是 `redundancy`，任务日志跟「补齐对话附件」**分开**（§E2）。 */
   function redundancyPageMarkup({ library = {}, result = null } = {}) {
     const lib = library || {};
     const cell = (label, value, why) => '<div class="attachment-result-row"><strong>' + esc(value) + '</strong><span>' + esc(label) + '</span>'
@@ -43125,31 +44040,31 @@ const { c, t } = require('../copy');
       + '</section></div></section>';
   }
 
-  
+  /* ⭐ 2026-10-01（第 9 轮）**删掉一份死副本**：这里原来还有一个 `integritySideMarkup()`
+     （「完整性」面右侧那一列，冻结 §H 的旧写法）—— 它**没进 `module.exports`**、全工程也没人调。
+     那三颗在第㊶批「照样稿重排」时已经改成 v8 的 `.controlrow`（并排写法），
+     渲染在 `attachment-view.js` 的 `integrityFaceMarkup` 里 —— 那里也有一份同样的死副本，一起删了。 */
 
-
-
-
-  
-
-
-
-
-
-
-
-
-  
-
-
-
-
+  /* ── 「补交」**独占步骤工作区**（冻结 §C3 的五步状态机 + §C1 队列 + §C2 只读核对）。
+     §C3 的五步：0 待补交首页 · 1 选择文件 · 2 核对 · 3 接管 / 人工确认接管 · 4 完成。
+     接线要求（都在这一份标记 + 下面那几段接线里）：
+       · **未完成当前步骤，未来步骤不可滚入** —— `reached` 之后的那几步带 `disabled`；
+       · **已访问步骤可以滚回** —— `<= reached` 的那几步都能点；
+       · **「重新选择」才重新弹系统文件选择器**；
+       · 完成那一刻**不保留空的「补交 0」**。
+     ⚠️ 这一份只认"当下该画什么"（`step` / `reached` / `queue` / `selection` / `inspection` / `result`），
+        步骤怎么走、什么时候换页，全在接线那一处（渲染层不持状态）。 */
+  /* ⭐ 「按来源筛」（她 2026-10-01 定的）：能力留着、先不启用 ——
+   ⚠️ 为什么先不启用：附件现在还从属于对话（附件 ↔ 对话匹配），
+      "自由移动附件"是 4.0 的事；现在摆出来会给人"能管附件"的错觉。
+   这一处就是那个接口：enabled 默认 false → 界面不摆筛子；
+   4.0 打开它时，origin 这一轴直接接上去（口径就是 originCounts 那三个数）。 */
 const SOURCE_FILTER = Object.freeze({ axis: 'origin', enabled: false, keys: Object.freeze(['input', 'output', 'unknown']) });
 
-
-
-
-
+/* ⚠️ 形状**一点没变**（还是每一步 [标签, 小字] 两格），只是那两句话现在从文案表来
+   （`attachment.step.*`，字在 `src/ui/copy/attachment.js`）。
+   ⚠️ 取字要写**字面键**（就是下面这种 `c('attachment.step.…')`）：守卫 `COPY-003` 是按
+      "代码里写了 `c('…')`"反查"表里的键有没有人用"的，写成 `c(某个变量)` 它就看不见了。 */
 const SUPPLEMENT_STEPS = Object.freeze([
     Object.freeze([c('attachment.step.pending.label'), c('attachment.step.pending.hint')]),
     Object.freeze([c('attachment.step.choose.label'), c('attachment.step.choose.hint')]),
@@ -43160,10 +44075,10 @@ const SUPPLEMENT_STEPS = Object.freeze([
 
   function supplementStepsMarkup({ step = 0, reached = 0 } = {}) {
     const items = SUPPLEMENT_STEPS.map(([label, hint], index) => {
-      
-
-
-      const locked = index > reached;   
+      /* ⚠️ 「现在在第几步」用**状态类** `active` 表达（那张单子里的），
+         不另造 `data-attachment-step-state` —— 那个钩子没人读，MANAUDIT-008 当场判它是幽灵钩子。
+         走过的（done）不用额外标记：能点的就是走过的（`disabled` 那份才是未来的）。 */
+      const locked = index > reached;   // ⭐ §C3：未来的步骤不可滚入
       return '<button class="attachment-step' + (index === step ? ' active' : '') + '" data-attachment-step="' + index
         + '" data-attachment-step-go="' + index + '" type="button"' + (locked ? ' disabled' : '') + '>'
         + '<span class="attachment-step-no">' + (index + 1) + '</span><span class="attachment-step-label">' + esc(label) + '</span>'
@@ -43184,7 +44099,7 @@ const SUPPLEMENT_STEPS = Object.freeze([
     const now = Math.min(4, Math.max(0, Number(step) || 0));
     const head = '<div class="lc-subbar attachment-overlay-head"><button class="lc-back" data-attachment-page-back type="button">' + c('attachment.page.back.integrity') + '</button><div class="lc-title">' + c('attachment.page.supplement.title') + '</div><div></div></div>';
 
-    
+    /* 0. 待补交首页：机器补不回的那些（队列判据在 §C1 那一处，这里只列） */
     const listBody = rows.length
       ? rows.map((row) => '<button class="attachment-supplement-row" data-attachment-supplement-row="' + esc(row.attachment_id) + '" type="button">'
         + '<strong>' + esc(row.name) + '</strong>'
@@ -43197,12 +44112,12 @@ const SUPPLEMENT_STEPS = Object.freeze([
     const step0 = '<section class="attachment-center-section"><h4>' + c('attachment.supplement.step0.title') + '</h4>'
       + '<div class="row-meta" style="padding:4px 0">' + c('attachment.supplement.step0.intro') + '</div>'
       + '<div class="attachment-supplement-list">' + listBody + '</div>'
-      
-
+      /* 照样稿：「当前来源不可获取」那一列（+ 那三颗动作）就在**待补交**这一步里 ——
+         它原来是完整性页上一条独立功能块，样稿把它并进补交这条路了。 */
       + (typeof unavailableBoxMarkup === 'function' ? unavailableBoxMarkup() : '')
       + '</section>';
 
-    
+    /* 1. 选择文件 */
     const step1 = '<section class="attachment-center-section"><h4>' + c('attachment.supplement.step1.title') + '</h4>'
       + '<div class="row-meta" style="padding:4px 0">' + t('attachment.supplement.step1.intro', { name: esc(sel ? sel.name : c('attachment.supplement.no.selection')) }) + '</div>'
       + (sel ? '<div class="attachment-supplement-picked"><strong>' + c('attachment.supplement.picked') + esc(sel.name) + '</strong>'
@@ -43211,7 +44126,7 @@ const SUPPLEMENT_STEPS = Object.freeze([
       + '<div class="row-meta" data-attachment-supplement-repick-note style="padding:6px 0 0">' + c('attachment.supplement.repick.note') + '</div>'
       + '</section>';
 
-    
+    /* 2. 核对（只读） */
     const insp = inspection || null;
     const step2 = '<section class="attachment-center-section"><h4>' + c('attachment.supplement.step2.title') + '</h4>'
       + (insp
@@ -43228,13 +44143,13 @@ const SUPPLEMENT_STEPS = Object.freeze([
         : '<div class="attachment-empty">' + c('attachment.supplement.step2.empty') + '</div>')
       + '</section>';
 
-    
+    /* 3. 接管 / 人工确认接管 */
     const mismatched = Boolean(insp) && insp.verification_level === 'mismatch';
     const step3 = '<section class="attachment-center-section"><h4>' + (mismatched ? c('attachment.supplement.step3.mismatch.title') : c('attachment.supplement.step3.title')) + '</h4>'
       + '<div class="row-meta" style="padding:4px 0">' + (mismatched
-        
-
-
+        /* ⚠️ 2026-10-01（第 26 批）：这一句原来住在这儿、中间还夹着两个看得见的 markdown 星号
+           （「不是同一份」那几个字），她截图里真看见过星号。现在按文案表那几条规矩搬进
+           `attachment.supplement.step3.mismatch.note`，星号去掉、其余一个字没动（语义没改）。 */
         ? c('attachment.supplement.step3.mismatch.note')
         : c('attachment.supplement.step3.ok')) + '</div>'
       + '<div class="attachment-find-tools" style="margin-top:8px">'
@@ -43244,7 +44159,7 @@ const SUPPLEMENT_STEPS = Object.freeze([
         : '<button class="primary" data-attachment-supplement-commit type="button">' + c('attachment.supplement.commit') + '</button>')
       + '</div></section>';
 
-    
+    /* 4. 完成 */
     const step4 = '<section class="attachment-center-section"><h4>' + c('attachment.supplement.step4.title') + '</h4>'
       + '<div class="row-meta" style="padding:4px 0">' + esc((result && result.message) || c('attachment.supplement.step4.default')) + '</div>'
       + '<div class="attachment-find-tools" style="margin-top:8px"><button class="primary" data-attachment-supplement-finish type="button">' + c('attachment.supplement.finish') + '</button>'
@@ -43259,14 +44174,14 @@ const SUPPLEMENT_STEPS = Object.freeze([
       + '<div class="attachment-center-scroll">' + bodies[now] + '</div></section>';
   }
 
-  
-
-
-
-
-  
-
-
+  /* ── 「自动补齐结果」**独占页**（冻结 §H + §B1 的结果模型）。
+     §B1 明说"不许只弹一条会飘走的消息"，要这四件事：自动补回多少 / 仍需人工处理多少（进主账）/ 已结案 / 不属于本轮。
+     ⚠️ 四个数**全部来自算好的那一份**（`attachmentRepairOutcomeBreakdown`，一处判据）——
+        这里只管念，绝不自己数（渲染层连 asset_ids 都不许碰，守卫钉着这一条）。
+     ⚠️ 没跑过就说没跑过：**不许摆一排 0**（0 会被读成"一件都不欠"）。 */
+  /* ⭐ 照样稿那一屏（她 2026-10-01 拍的 A′）：结论居中 · 清单居左限宽 300 · 一条短界（88%）· 三颗按钮居中横排。
+     组与组的距离一律 18px（结论→清单 · 清单→界 · 界→按钮），上下内边距相等 —— 上一版下面比上面松一倍，她一眼看出不齐。
+     三颗收尾复用现成的注册表（存待找清单 / 确认放弃）；「先不处理」走现成的返回接线。 */
   function repairResultPageMarkup({ breakdown = null, headline = '', detail = '', ranAt = '', reasons = [], unavailableCount = 0 } = {}) {
     const b = breakdown || null;
     const autoCount = Number((b && b.auto_recoverable_count) || 0);
@@ -43284,7 +44199,7 @@ const SUPPLEMENT_STEPS = Object.freeze([
       ? rows.map(([label, count, why]) => '<div class="attachment-result-row"><strong>' + esc(count) + '</strong><span>' + esc(label) + '</span>'
         + '<small>' + esc(why) + '</small></div>').join('')
       : '<div class="attachment-empty">' + c('attachment.repair.not.run') + '</div>';
-    
+    /* 「为什么还差这几件」：只念有数的（0 的那一行不摆 —— 她定过「没有的别占位置」）。 */
     const whyRows = (Array.isArray(reasons) ? reasons : [])
       .filter((item) => Number(item && item.count) > 0)
       .map((item) => '<div class="attachment-whyrow"><span>' + esc(item.label) + '</span><span class="n">' + esc(item.count) + ' ' + c('attachment.unit.items') + '</span></div>')
@@ -43300,7 +44215,6 @@ const SUPPLEMENT_STEPS = Object.freeze([
       + '<div class="attachment-result-extra">' + esc(ranAt ? c('attachment.repair.ran.at') + ranAt : '') + '</div>'
       + '</div>'
       + '<section class="attachment-center-section">'
-      
       + (b ? '<div class="attachment-result-headline">' + esc(t('attachment.repair.total', { n: totalCount })) + '</div>'
         + '<div class="row-meta" style="padding:2px 0 8px">' + esc(t('attachment.repair.total.note', { n: totalCount })) + '</div>' : '')
       + '<div class="attachment-result-grid">' + body + '</div>'
@@ -43771,29 +44685,29 @@ module.exports = {
 },
 "src/ui/stations/attachment-views.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
+/*
+ * attachment-views.js — 附件站「三个看法」（按时间 / 按对话 / 文件库）的标记。
+ *
+ * ⭐ 2026-10-01（第 23 轮 · 还 SEAM-002 那笔账）：这一块原来住在 attachment-view.js 里（整份 466 行 > 上限 400）。
+ *   它是内聚的一块（三个看法的表头 + 三块内容），整块只用到 esc 与 rateText 两个名字 ——
+ *   所以连 rateText 一起搬过来（rateText 只服务这三块）；原文件里改成 require 再原样导出 → 公开面一个字不变。
+ *
+ * 四道缝的规矩照旧：这里是纯渲染（只拼字符串），不碰 DOM / 不读状态 / 不调控制器。
+ */
 (function (module, exports, require) {
 
   const { esc } = require('../html');
-  
-
+  /* ⭐ 文案表（她 2026-10-01：「只要是文字的，全部都给我解耦」）—— 渲染层**只写键，不写整句**。
+     改字只改 `src/ui/copy/attachment.js`（键的规矩见 `src/ui/copy.js` 顶上那段）。 */
   const { c, t } = require('../copy');
-  
+  /* 保存率那一格：算不出来就「—」（绝不编一个 100%）。 */
   function rateText(rate) { return rate == null ? '—' : (Math.round(rate * 10) / 10) + '%'; }
 
-  
-  
-
-
-
+  /* 照样稿 `.views`：三颗 `viewtab` **三等分**（激活态 = 加粗 + 底下一条 2px 短横线，不是芯片底色）。 */
+  /* 三颗的字在文案表里（`attachment.tab.*`）—— 这里只留"键"。
+     ⚠️ 取字那一步要写**字面键**（`c('attachment.tab.time')` 这种写法）：守卫 `COPY-003` 是
+        按"代码里写了 `c('…')`"反查"表里的键有没有人用"的，写成 `c(labelKey)` 那种变量
+        它就看不见了（表里那三条会被判成僵尸键）。 */
   const THREE_VIEW_TABS = Object.freeze([
     Object.freeze(['time', c('attachment.tab.time')]),
     Object.freeze(['conversation', c('attachment.tab.conversation')]),
@@ -43804,27 +44718,27 @@ module.exports = {
       + THREE_VIEW_TABS.map(([key, label], index) => '<button class="viewtab' + (index === 0 ? ' active' : '') + '" data-attachment-view="' + esc(key) + '" type="button">' + esc(label) + '</button>').join('')
       + '</div>';
   }
-  
-
-
+  /* ⚠️ 照样稿之后那三颗视图挪进了 controlrow（threeViewsTabsRowMarkup）—— 但**默认仍然拼在这里**：
+     ARRAYEL-002 / THREEVIEW 那两条量的就是「三颗 + 三块内容 1:1」。附件那一页自己传 tabs: false
+     （那一页的工具栏里已经有一份，两组同样的锚点会打架）。 */
   function threeViewsMarkup(model = {}, { rateText = (r) => (r == null ? '—' : r + '%'), tabs = true } = {}) {
-    
-
+    /* ⚠️ 默认值 `model = {}` 只在"没传"时生效，**显式传 null** 会绕过它 → 这里当场兜一下：
+       渲染层不许因为外面少喂一格就抛（抛了她看到的就是"整页空白"）。 */
     if (!model) model = {};
     if (!model.available) {
       return '<section class="attachment-center-section"><h4>' + c('attachment.views.title') + '</h4><div class="row-meta">' + c('attachment.views.no.ledger') + '</div></section>';
     }
-    
-
-
-
-
-
-
-
-
-
-
+    /* 「按时间」那一行 —— **必须按覆盖情况分话说**（2026-09-30 施工单 §K 第 2 步 / 冻结 §6.1）。
+       ⚠️ 这一步修的是**一句不实话**：老写法对每一档都写「已拿全」，
+          可那一档要是压根没被正式导出过（平台那几天根本没读过），
+          「已拿全」是假的 —— 不是"齐了"，是"没去看过"。
+       三句话（判据在 `applyExportCoverageToViews` 一处，这里只念）：
+         · uncovered            → 「未导出」（**禁止显示 0/0 或 100%**）
+         · covered 但没有内容    → 「无新增」
+         · covered 且有内容      → `应存 / 已存 / 还缺`
+         · partial              → 「部分覆盖」+ 数字（**不许说"已拿全"**，那等于说整段都覆盖了）
+       ⚠️ `coverage` 是 `undefined` 时（老调用点没交覆盖）**照旧报数字**：
+          不知道就不能断言"未导出"，那也是另一种谎。 */
     const timeRowHtml = (row) => {
       const head = esc(row.label) + ' · ' + esc(row.conversation_count) + ' ' + c('attachment.unit.conversations');
       if (row.coverage === 'uncovered') {
@@ -43835,9 +44749,9 @@ module.exports = {
         return '<div class="attachment-row"><div class="row-main"><div class="row-title">' + head + '</div>'
           + '<div class="row-sub"><strong>' + c('attachment.views.no.new') + '</strong> · ' + c('attachment.views.no.new.note') + '</div></div></div>';
       }
-      
-
-
+      /* ⚠️ `partial` 那一档**不许说「已拿全」**：它只覆盖了一部分，
+         "已拿全"会被读成"这一段整段都齐了"（正是冻结 §6.2 禁止的那种过度声明）。
+         所以"已拿全"只在**确实被完整覆盖过**（或不知道覆盖情况这条老路）时才敢写。 */
       const coveredFully = row.coverage !== 'partial';
       const counts = c('attachment.views.should.store') + ' ' + esc(row.should_store_asset_count) + ' · ' + c('attachment.views.stored') + ' ' + esc(row.stored_asset_count)
         + (row.missing_asset_count
@@ -43868,21 +44782,21 @@ module.exports = {
       t('attachment.library.conversation.refs', { referenced: esc(lib.referenced_asset_count), present: esc(lib.referenced_present_asset_count ?? lib.present_asset_count), missing: esc(lib.missing_asset_count), rate: esc(rateText(lib.save_rate)) }),
       t('attachment.library.account.library', { registered: esc(lib.registered_asset_count), libraryOnly: esc(lib.library_only_count) }),
       t('attachment.library.orphan.assets', { n: esc(lib.orphan_asset_count) }),
-      
-      
-      
+      // ⛔ 2026-09-28 附件收尾（施工单 §9）：原来这句指路到「下面那一节『文件库体检』」——
+      //   那一节已经**整块拿掉**了（并入「管理 → 检查变化」）。指路必须指向**真的还在**的入口，
+      //   否则她照着点会找不到（那比不指路更糟）。
       c('attachment.library.health.pointer'),
-      
-
-      
+      /* ⚠️ 照样稿 `#orphanRow` 的位置：「没有对话引用」+「补齐文件库备份」长在**文件库这个视图里**，
+         不在顶上那一排按钮里（我上一版把它摆在顶上那一列了）。 */
+      /* ⚠️ **有东西才摆**：一个都没有的时候不摆这一行（也就不会出现样稿禁的 "0 / 0"）。 */
       (Number(lib.unreferenced_asset_count)
         ? '<div class="attachment-orphan-row"><span>' + c('attachment.library.unreferenced') + ' ' + esc(lib.unreferenced_present_count) + ' / ' + esc(lib.unreferenced_asset_count) + '</span>'
           + '<button class="attachment-row-action" data-attachment-redundancy-entry type="button">' + c('attachment.redundancy.title') + (Number(lib.unreferenced_missing_count) ? ' ' + esc(lib.unreferenced_missing_count) : '') + ' ›</button></div>'
         : ''),
     ].map((line) => {
-      
+      /* ⚠️ 那一行本身就是一块 HTML（「没有对话引用」那个入口）—— 原样留着，不切。 */
       if (String(line).startsWith('<div')) return line;
-      
+      /* 照样稿 .row：标题 + 小字（我们那几句原来是「标题：正文」一整句，按第一个「：」切）。 */
       const at = String(line).indexOf('：');
       const head = at > 0 ? String(line).slice(0, at) : String(line);
       const rest = at > 0 ? String(line).slice(at + 1) : '';
@@ -43900,27 +44814,27 @@ module.exports = {
 
 
 
-  
-
-
-
-
-
-
-  
-
-
-
-
-
-
-
+  /* ⭐ 2026-10-01（这一程 · 还 SEAM-002 的**行数**那半笔）：下面三样是**从 `attachment-view.js 整段搬过来的**
+     （一个字节没改：`unavailableRowMarkup` / `unavailableRowsMarkup` / `unavailableCopyText`）——
+     那一份当时 431 行（上限 400），多出来的正好是这 31 行。
+     ⚠️ 它们跟"三个看法"同类（都是**附件站独立成块的展示**），所以放这一份、不塞进
+        `attachment-pages-view.js`（那一份是"三个**独占页**"＝进去做一件事）。
+     ⚠️ `attachment-view.js` 里**原样 require 再原样导出**这三个名字（公开面一个字没变）——
+        外壳与守卫读的还是 `attachmentView.unavailableCopyText(…)` / `unavailableRowsMarkup(…)`。 */
+  /* 「当前来源不可获取」那一块 —— 里面那三颗动作（存一份待找清单 / 确认放弃 / 把放弃的重新算进来）
+     由接线层按 `data-*` 找到并挂上（`ui-actions` 注册表）。这张单子**按需取**：谁渲染谁去要。
+     ⚠️ 2026-09-28 附件收尾（施工单 §10 正式文案）：标题从口语「平台拿不到的附件」改成
+     「**当前来源不可获取的附件**」—— 强调的只是**当前账号 / 当前平台来源**拿不到，
+     不代表本地没有、也不代表永远拿不到（她给的正式解释：插件已经确认这件附件存在，
+     但当前账号/平台来源没有提供可下载的本体；可以存待找清单、人工找回并交回，或确认放弃）。
+     ⚠️ **只改屏幕上这句**：`data-attachment-unavailable-*` 那些钩子、以及盘上那份清单文件名一律不动
+        （改钩子会打断接线与守卫；改文件名会把她认识的旧文件变成孤儿）。 */
   function unavailableBoxMarkup() {
     return '<div class="attachment-unavailable-inline" data-attachment-unavailable-box><div class="row-meta" data-attachment-unavailable-copy>' + c('attachment.unavailable.reading') + '</div><div class="row-meta" data-attachment-unavailable-last></div><div data-attachment-unavailable-list></div><div class="attachment-find-tools" style="margin-top:8px"><button class="secondary" data-attachment-unavailable-checklist type="button" style="margin-left:6px">' + c('attachment.unavailable.checklist') + '</button><button class="secondary" data-attachment-unavailable-abandon type="button" style="margin-left:6px">' + c('attachment.unavailable.abandon') + '</button><button class="secondary" data-attachment-unavailable-restore type="button" style="margin-left:6px;display:none">' + c('attachment.unavailable.restore') + '</button></div></div>';
   }
 
-  
-
+  /* 「平台拿不到的附件」那一列里的一行（她 2026-09-18 定的三件之一：给她自己下载下来的文件发身份牌）。
+     ⚠️ 只收纯数据：名称 / 来源 / 大小 / 试过几次 / 状态码 / 技术详情那三格。 */
   function unavailableRowMarkup(row = {}) {
     return `<div class="attachment-failure" data-claim-attachment="${esc(row.attachment_id)}"><strong>${esc(row.name)}</strong>`
       + `<small>${c('attachment.row.from.label')}${esc(row.conversation_title || c('attachment.row.unknown.source'))}`
@@ -43933,21 +44847,21 @@ module.exports = {
       + `<details><summary>${c('attachment.common.tech.details')}</summary><div class="attachment-tech">attachment_id: ${esc(row.attachment_id)}<br>${c('attachment.row.platform.file.id')} ${esc(row.file_id || row.pointer || '—')}<br>${esc(String(row.last_reason || '').slice(0, 200))}</div></details></div>`;
   }
 
-  
+  /* 那一列一共只列 20 行（她定过的硬顶）—— 超出的如实说"都在那份清单里"。 */
   function unavailableRowsMarkup(rows = []) {
     const shown = rows.slice(0, 20);
     return shown.map(unavailableRowMarkup).join('')
       + (rows.length > 20 ? `<div class="row-meta" style="padding:6px 2px">${t('attachment.unavailable.more', { n: esc(rows.length - 20) })}</div>` : '');
   }
 
-  
+  /* 那一块顶上那句话：**她自己确认放弃过的**要如实说清（不再算进完整性、记录还留着、随时能撤销）。 */
   function unavailableCopyText({ count = 0, abandoned = 0 } = {}) {
     if (!count) {
       return abandoned
         ? t('attachment.unavailable.none.with.abandoned', { n: abandoned })
         : c('attachment.unavailable.none');
     }
-    
+    // 施工单 §10 正式文案（原来是口语「平台明确不给 / 插件拿不到」）
     return t('attachment.unavailable.summary', { n: count });
   }
 
@@ -43961,32 +44875,32 @@ module.exports = {
 
 'use strict';
 
-
-
-
-
-
-
-
-
+/* ══ 「本地对话」这一摊的**标记**（冻结《管理_本地对话_UI冻结》）══════════════════════
+   ⚠️ 2026-10-01（第㉙批）从 `manage-view.js` **整段搬到这里** —— 那一份搬到 429 行、撞上 400 那条线，
+      而那条线正是"别把一站攒成一个上帝模块"的那条。搬的是**标记**，一个字节都没改。
+   ⚠️ 两样公共件（`subbar` / `breathFilterMarkup`）**由调用方交进来**，这里不 require 回去
+      （反过来 require 会绕成一个圈）。`esc` 是叶子工具，直接 require。
+   ⚠️ 这一页自己的那几段 CSS **还在 `manage-view.js` 里**（它的 `styles` 段与外壳的占位符一一对应，
+      段的位置不能挪）—— 所以这个文件 `styles` 是空的：**长相在那边、标记在这边**，
+      两边都只认同一套类名（SEAM-003 / SEAM-008 一起看着）。 */
 
 const { esc } = require('../html');
-
-
+/* ⚠️ 2026-10-01（文案解耦）：这一份里**一个字都不许再写死** —— 界面上看得见的每一句都从
+   `src/ui/copy/manage.js` 按**键**取（`c` 取整句 / `t` 取带空的那句）。键写错当场抛。 */
 const { c, t } = require('../copy');
 
-  
-
-
-
+  /* ── 「本地对话」那一页 ────────────────────────────────────────────────
+     顶上那一行：搜索 · **来源三档**（全部对话 / 自命名 / 项目）· 状态三档（当前 / 归档 / 回收）。
+     行只收纯数据：`{ id, title, meta, time, state, source }`（state / source 是**接线层算好的**，
+     渲染器不认识账本）。 */
   function conversationRowMarkup(row = {}) {
-    
-
-
-
-
-
-
+    /* ⭐ 2026-10-01（她这一轮亲拍 · 口径 1）：**照 v2「活的」那一份渲染** —— v2 真渲染出来的行是
+       `<article class="lc-row" data-lc-id="…"><div><div class="lc-row-title">标题</div><div class="lc-row-meta">项目 · 今天 23:42 · 视频制作 / 工具</div></div><div class="lc-row-time">09-29</div></article>`
+       —— **没有状态胶囊**，时间是**右边单独一列**（`.lc-row-time`）。
+       ⚠️ 那份**被 CSS 藏起来的静态演示区**（`#convList .conv-row`）里才用胶囊 + 时间并进 meta ——
+          她这一轮点名：**不要照那一份**（"不要照那份被 CSS 藏起来的静态演示区"）。
+       ⚠️ 能力锚点一个没动：`data-conv-row` / `data-conv` / `data-state` / `data-source` / `.object-editor`。
+       ⚠️ 行模型里 `stateLabel` 照旧算着（`CONVSRC-003` 钉着那一行）——只是**这一行不再画它**。 */
     return `<article class="conversation-row" data-conv-row data-conv="${esc(row.id)}" data-state="${esc(row.state)}" data-source="${esc(row.source)}">`
       + '<div class="row-compact">'
       + '<div>'
@@ -43997,31 +44911,31 @@ const { c, t } = require('../copy');
       + '</div><div class="object-editor" data-object-editor></div></article>';
   }
 
-  
+  /* ⚠️ 「一「格」呼吸式筛选」那块标记（`breathFilterMarkup`）**不在这儿** ——
+     它是**导出/提取与本地对话共用**的那一份（BF-001~007 钉着"只有一处实现"），
+     所以它留在 `manage-view.js` 里，跟 `subbar` 一样由调用方交进来。
+     冻结《管理_本地对话_UI冻结》§1.2 要求本地对话的筛选必须复用综合 v6 那套"呼吸式筛选轴" ——
+     正因为共用同一份标记，两站的锚点与长相才会逐字相同。 */
 
-
-
-
-
-  
-
-
+  /* 本地对话的**两个**轴（冻结 §3.2）：来源 / 状态。**没有"时间"** —— 那是导出/提取才有的第三个轴。
+     ⚠️ 状态那三档跟导出/提取**不是一回事**：那边是「当前 / 当前+归档 / 仅归档」，
+        管理这一页是生命周期三档「当前 / 归档 / 回收」（冻结 §3.2 明确点出这个区别）。 */
   const CONVERSATION_AXES = Object.freeze({
     source: Object.freeze({ name: c('manage.conversations.axis.source'), options: Object.freeze([['all', c('manage.conversations.source.all')], ['self', c('manage.conversations.source.self')], ['project', c('manage.conversations.project.title')]]) }),
     state: Object.freeze({ name: c('manage.conversations.axis.state'), options: Object.freeze([['current', c('manage.conversations.state.current')], ['archive', c('manage.conversations.state.archive')], ['recycle', c('manage.conversations.state.recycle')]]) }),
   });
 
-  
-
-
-
-
-
-
-
-
-
-
+  /* ── 本地对话的**详情整页**（冻结 §5）────────────────────────────────────────────────
+     她原话：「点一条对话之后，**整个工作区展开成对话详情**，不再是我上一版那个小弹窗」。
+     布局（冻结 §5）：
+        标题 / 短 ID · 来源
+        当前位置 / 来源            ← 「位置」这件事**独占一块**
+        [ 修改分类 ]
+        ────────────────
+        [ 归档 ]      [ 放入回收 ]  ← 生命周期**另一块**
+     归档态（§7）只有 移回当前 / 放入回收，**不显示修改分类**；
+     回收态（§8）只有 恢复对话。
+     ⚠️ 三颗按钮**不许挤成一排** —— 那是冻结 §9.1 点名的"挤成一团"。 */
   function conversationDetailMarkup({ title = '', shortId = '', folder = '', source = '', state = 'current' } = {}) {
     const head = '<div class="lc-head"><strong>' + esc(title || c('manage.conversations.untitled')) + '</strong>'
       + '<div class="lc-id">' + esc(t('manage.conversations.head.meta', { id: shortId || '', source: source || '' })) + '</div></div>';
@@ -44044,13 +44958,13 @@ const { c, t } = require('../copy');
     return head + location + '<div class="lc-divider"></div>' + lifecycle;
   }
 
-  
-
-
-
-
-  
-
+  /* ── 「修改分类」**独立页**（冻结 §6）────────────────────────────────────────────────
+     只做一件事：为当前对话选一个**已经存在**的分类。
+     ⚠️ 冻结 §6.1 逐条禁止（都有守卫钉着）：`＋ 新建分类` / `检查网页标题` / 分类规则编辑器 /
+        手工输入新目录路径 / `使用输入路径`。理由一句话：
+        「修改某一条 Conversation 的分类」**不承担**"创建新的分类体系"的职责 —— 那去「管理 → 分类规则」。 */
+  /* 已有分类那几行（**打开时才填**：要按"当前这条对话在哪"标出"当前"）。只列传进来的那几个 ——
+     渲染层不自己去库里翻（那是接线层的事）。 */
   function categoryRowsMarkup({ categories = [], current = '' } = {}) {
     const at = String(current || c('manage.conversations.folder.unknown'));
     return categories.map((name) => { const path = String(name), cur = path === at;
@@ -44067,9 +44981,9 @@ const { c, t } = require('../copy');
       + '</section>';
   }
 
-  
-
-
+  /* ── 「项目档」（冻结 §4）───────────────────────────────────────────────────────
+     来源选「项目」以后**先看项目列表**，点一个才进那个项目的对话 ——
+     不是把所有项目的对话混在一起铺开。条数与"0 条就点不动"由接线层按时算（那要状态判据）。 */
   function projectRowsMarkup({ projects = [] } = {}) {
     return projects.map((item) => {
       const name = String(item.name || '');
@@ -44082,7 +44996,7 @@ const { c, t } = require('../copy');
     }).join('');
   }
 
-  
+  /* 具体项目那一页：`‹ 全部项目` + 这个项目的对话（对话行**复用**列表那一页那一套）。 */
   function projectConversationsMarkup({ rows = [] } = {}) {
     return rows.length
       ? rows.map(conversationRowMarkup).join('')
@@ -44103,19 +45017,19 @@ const { c, t } = require('../copy');
     return subbar(c('manage.conversations.title'))
       + '<div class="lc-root">'
       + '<section class="lc-page active" data-lc-page="list">'
-      
-
-
-
-
-
+      /* ⭐ 2026-10-01（她这一轮亲拍 · "其余六条"之一 · 补上 v2 那条 `.lc-subbar`）：
+         v2 的列表页**两条头** —— `.head`（`‹` + kicker「管理」+ h1「本地对话」，那是 `#conversations` 自己的）
+         **然后** `.lc-root > .lc-page[list] > .lc-subbar`（`<button class="lc-back" id="lcHomeBack">‹ 管理</button>`
+         + **居中** `.lc-title`「本地对话」+ 空的第三格；42px、grid 1fr auto 1fr、下面一条线）。
+         我们原来只有一条（详情/分类/项目那三页才有 `.lc-subbar`）→ 补上这一条，四条子页形状就一致了。
+         ⚠️ 用法跟 `.page-head` 上那颗一样（`data-manage-close`）→ 点了回管理一级（接线一处都不加）。 */
       + '<div class="lc-subbar"><button class="lc-back" data-manage-close type="button">‹ ' + c('manage.page.kicker') + '</button><div class="lc-title" data-manage-title-dup>' + c('manage.conversations.title') + '</div><div></div></div>'
       + '<div class="library-toolbar"><input class="control" data-conv-search placeholder="' + c('manage.conversations.search') + '"></div>'
       + `<div class="picker-filter-axis manage-filter-axis" data-filter-axis="1">${axis}</div>`
       + '<div class="list-scroll" data-list-scroll>' + rows.map(conversationRowMarkup).join('')
       + '<div class="hint hidden" data-conv-empty style="padding:14px 4px">' + c('manage.conversations.empty') + '</div>'
       + '</div>'
-      
+      /* 来源=项目 时摆这一块（项目列表），对话那一块同时收起来 —— 两块的切换在接线层一处关掉。 */
       + '<div class="list-scroll lc-project-list hidden" data-lc-project-list>' + projectRowsMarkup({ projects })
       + '<div class="hint hidden" data-lc-project-empty style="padding:14px 4px">' + c('manage.conversations.projects.empty.all') + '</div>'
       + '</div></section>'
@@ -44128,9 +45042,9 @@ const { c, t } = require('../copy');
       + '</div>';
   }
 
-
-
-
+/* ⚠️ 这一份**没有自己的 CSS 段**（styles 是空的）：这一页那几段 CSS 还在 manage-view.js 里
+   （它的 styles 段与外壳的占位符一一对应，段的位置不能挪）。写成一个**具名常量**再导出 ——
+   SEAM-001 认的是"要么纯函数、要么 Object.freeze 的常量"，写在 export 字面量里它读不出来。 */
 const styles = Object.freeze([]);
 
 module.exports = {
@@ -44312,7 +45226,7 @@ module.exports = {
 
 
 
-    /* [REV-2026-10-08] 照 v2 母版（用户 2026-10-01 亲点）：kicker「管理」+ h1「本地资料库」。
+    /* [REV-2026-10-07] 照 v2 母版（用户 2026-10-01 亲点）：kicker「管理」+ h1「本地资料库」。
      原来只有一个 h1 却用了 kicker 的键（策略串了）—— v2 的「本地资料库」一直在表里没人用。
      [REV-2026-10-08] 同一天：**老库接管的独立入口**就放在首页这条 head 下面
      （`.manage-takeover`，`data-manage-takeover-group`）。登记表已把 `library-upgrade` 判成 `auto`，
@@ -44349,10 +45263,6 @@ module.exports = {
 
   
 
-  /* [REV-2026-10-08] 用户 2026-10-08 锁定的**两种卡片形态**：
-       ① 落点选择（`pendingExtraMarkup`：下拉里是**文件夹名** + "选一个文件夹"）；
-       ② 网页命名（`pendingPairingMarkup`：候选是**本地文件夹名**，**有候选 / 没候选两态**）。
-     ②的"没候选"态 = 主按钮**不灰**、输入框可直接填（datapick 只作建议，填不填都能登记）。 */
   /* [REV-2026-10-08] 依据 v10（`待处理_终版三格_v10.html`）：
        · 卡片里**只有两颗按钮** —— 主按钮 + 一颗「忽略（这次不处理）」（在 `pendingActionsMarkup` 里出）；
        · 「稍后处理」在**卡片外面那一条**（`pendingLayerMarkup` 的 `.pending-bar`，跟「1 / 3」并排）；
@@ -44372,12 +45282,20 @@ module.exports = {
     return rows.join('');
   }
 
-  /* ② 网页命名那一格：**候选 = 本地文件夹名**。
-     · `hasCandidates:true`  → 搜索 + 下拉（下拉里是本地文件夹名），**必须选**一个才能配对；
-     · `hasCandidates:false` → **一个候选都不摆**（照 v10 的 `options: []`）：输入框**留空也能走**
-       （主按钮不灰），只登记标题格式成规则，文件夹以后再建、建好自动归位；
-       愿意的话也能直接在框里把那个夹的名字打出来（`typedPair` 会拿它当落点）。
-     ⚠️ `hasCandidates` 是**唯一的判据**（接线层与主按钮文案读的也是它）。 */
+  
+
+
+  // [REV-2026-10-08] 用户 2026-10-08 锁定的**两种卡片形态**：
+  //   ① 落点选择（`pendingExtraMarkup`：下拉里是**文件夹名** + "选一个文件夹"）；
+  //   ② 网页命名（`pendingPairingMarkup`：候选是**本地文件夹名**，**有候选 / 没候选两态**）。
+  // ②的"没候选"态 = 主按钮**不灰**、输入框可直接填（datalist 只作建议，填不填都能登记）。
+
+  // ② 网页命名那一格：**候选 = 本地文件夹名**。
+  //   · `hasCandidates:true`  → 搜索 + 下拉（下拉里是本地文件夹名），**必须选**一个才能配对；
+  //   · `hasCandidates:false` → **一个候选都不摆**（照 v10 的 `options: []`）：输入框**留空也能走**
+  //     （主按钮不灰），只登记标题格式成规则，文件夹以后再建、建好自动归位；
+  //     愿意的话也能直接在框里把那个夹的名字打出来（`typedPair` 会拿它当落点）。
+  //   ⚠️ `hasCandidates` 是**唯一的判据**（接线层与主按钮文案读的也是它）。
   function pendingPairingMarkup({ heading = '', candidates = [], empty = '', hint = '', hasCandidates = null, inputId = 'pending-pair-folder-options' } = {}) {
     const hasAny = hasCandidates === null ? Boolean((candidates || []).length) : Boolean(hasCandidates);
     const effective = hasAny ? (candidates || []) : [];
@@ -44396,8 +45314,6 @@ module.exports = {
       + help
       + '</div>';
   }
-
-  
 
 
   function pendingActionsMarkup(actions = []) {
@@ -44514,7 +45430,7 @@ module.exports = {
    原来是右边一颗**状态胶囊**（.state-pill）—— v2 活渲染的行**没有胶囊**，那是它那份**被 CSS 藏起来的静态演示区**里的东西；
    她点名"不要照那份"。所以胶囊连同它的规则一起撤掉（不留死 CSS），时间改到**右边单独一列**。
    ⚠️ 颜色用令牌 --muted-2（v2 那一档淡灰与我们这个令牌同值），不往这一层再塞一个裸色值。
-   ⚠️ 这一段在模板字符串里面：一个反引号都不许写。 */.conversation-row{padding:11px 4px}.conversation-row .row-compact{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px}.conversation-row .row-time{flex:none;font-size:10px;color:var(--muted-2);align-self:center;white-space:nowrap}/* ⭐ 2026-10-01（第 20 轮，照 v2 的 #ignore）：小标 .section-caption{margin:18px 0 6px 43px;10px/850/.06em} · .list{margin-left:43px;border-top:1px solid var(--line)} · .row{min-height:58px;border-bottom:1px solid var(--line);grid 1fr auto;gap:12px;padding:9px 2px} · .row-actions{display:flex;gap:6px} · .primary-mini{background:var(--accent);color:#fff;border:0} */.section-caption{margin:18px 0 6px 43px;font-size:10px;color:var(--muted-2);font-weight:850;letter-spacing:.06em}.list{margin-left:43px;border-top:1px solid var(--line)}/* ⚠️ 2026-10-05 录制前：忽略行两道病一起治。① 它原来没有 grid（只有对话行有），右边两颗按钮就压在正文 meta 上；② .row-side 在外壳里是 position:absolute（给对话行那套用的），绝对定位的元素不参与 grid 排版，光加 grid 没用 —— 必须把它拉回文档流（position:static），否则第二列算出来永远是 0，按钮照样压字。 */.ignored-row>.row-compact{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;min-width:0;overflow:hidden}.ignored-row>.row-compact>.row-main{min-width:0;overflow:hidden}.ignored-row>.row-compact>.row-main>.row-title,.ignored-row>.row-compact>.row-main>.row-meta{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ignored-row>.row-compact>.row-main>.row-title{min-height:32px;display:flex;align-items:center}.ignored-row>.row-compact>.row-side{position:static;right:auto;top:auto;transform:none;align-self:start;justify-self:end;white-space:nowrap}.ignored-row>.row-compact>.row-side>button{height:32px;min-height:32px;display:inline-flex;align-items:center;justify-content:center;line-height:16px;font-size:10.5px;font-weight:650;padding:6px 10px;box-sizing:border-box}.primary-mini{height:26px;padding:0 9px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-size:10px;font-weight:800;cursor:pointer}.lc-root{height:calc(100% - 38px);min-height:0;display:flex;flex-direction:column}.lc-page{display:none;flex:1;min-height:0;flex-direction:column}.lc-page.active{display:flex}
+   ⚠️ 这一段在模板字符串里面：一个反引号都不许写。 */.conversation-row{padding:11px 4px}.conversation-row .row-compact{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px}.conversation-row .row-time{flex:none;font-size:10px;color:var(--muted-2);align-self:center;white-space:nowrap}/* ⭐ 2026-10-01（第 20 轮，照 v2 的 #ignore）：小标 .section-caption{margin:18px 0 6px 43px;10px/850/.06em} · .list{margin-left:43px;border-top:1px solid var(--line)} · .row{min-height:58px;border-bottom:1px solid var(--line);grid 1fr auto;gap:12px;padding:9px 2px} · .row-actions{display:flex;gap:6px} · .primary-mini{background:var(--accent);color:#fff;border:0} */.section-caption{margin:18px 0 6px 43px;font-size:10px;color:var(--muted-2);font-weight:850;letter-spacing:.06em}.list{margin-left:43px;border-top:1px solid var(--line)}/* ⚠️ 2026-10-05 录制前：忽略行原来**没有 grid**（只有对话行有），右边两颗按钮就压在正文 meta 上（现场截图：字叠在一起）。这里跟对话行对齐：同样的 1fr auto。 */.primary-mini{height:26px;padding:0 9px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-size:10px;font-weight:800;cursor:pointer}.lc-root{height:calc(100% - 38px);min-height:0;display:flex;flex-direction:column}.lc-page{display:none;flex:1;min-height:0;flex-direction:column}.lc-page.active{display:flex}
 /* ⭐ 2026-10-01（她这一轮亲拍 · "其余六条"之一）：.lc-subbar 照 v2 那段原值落 ——
    height:42px;flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 14px;border-bottom:1px solid
    + .lc-title{justify-self:center;font-size:12px;font-weight:720}（我们原来 flex + 13px/700 + 没有那条线、标题也没居中）。
@@ -44550,18 +45466,12 @@ module.exports = {
 .rules-empty{padding:16px 2px}
 .rules-empty strong{display:block;font-size:13px;color:var(--text)}
 .rules-empty .row-meta{margin-top:5px}
-/* ⭐ 2026-10-05 录制前：自命名规则的编辑器**必须跟「＋ 新建」用同一张页**。
-   原来从「已忽略」或「待处理」点「设为自命名规则」，走的是把列表行抬起来、
-   塞进浮层的另一套渲染 —— 浮层里没有高度约束，三步内容会挤在一起，
-   顶上那三行小字会叠成一片（现场截图就是这样），读起来像坏掉。
-   现在列表整页让位给编辑器：同一份 markup、同一套 wiring，只是不再"抬行"。 */
 .rules-card.editing-rule>.page-head,.rules-card.editing-rule>.rules-caption,.rules-card.editing-rule>.rules{display:none}
 .rule-page-editor{display:none;flex:1 1 auto;min-height:0;height:100%}
 .rules-card.editing-rule>.rule-page-editor{display:flex;flex-direction:column}
 .rule-page-editor>.rule-editor-top{flex:none;padding:12px 18px 0}
 .rule-page-editor>.rule-stage{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:14px 22px}
 .rule-page-editor>.rule-footer{flex:none}.rule-save-result{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;animation:ruleStepSoftIn .16s ease-out}.rule-save-result strong{font-size:22px;color:var(--accent)}.rule-save-result p{font-size:13px;line-height:1.6;color:var(--muted)}
-/* 「已忽略」那些行：右边那两颗按钮要跟标题同一行，不能单独飘在上面。 */
 `,
     `
 .object-focus{position:fixed;pointer-events:none;z-index:1200}.object-focus.active{pointer-events:auto}`,
@@ -44607,16 +45517,39 @@ module.exports = {
 
 
 
+/*
+ * src/ui/stations/picker-view.js —— **导出站 / 提取站那一份清单的"长什么样"**（纯渲染层）
+ *
+ * 她 2026-10-01 定的四道缝里的第②道（《UI与功能解耦方案_2026-10-01.md》）：
+ *   渲染层 = 纯函数 (数据) → HTML 字符串。**这个文件里不许出现**：
+ *     · addEventListener / appController. / querySelector / innerHTML / document.
+ *     · 任何模块级可变声明（let）
+ *   —— 一条都不许，守卫 tests/closure-decoupling-seams.test.js（SEAM-001/002）盯着。
+ *
+ * ⭐ 为什么这么分（成功判据）：**"以后换 UI 时，接线和状态一行都不用改。"**
+ *   验法：把这个文件**整份换掉**（换一套完全不同的类名与标记），接线（browser-app.js 里
+ *   wirePicker / renderPickerRows 那一段）与状态（src/ui/ui-state.js）一个字节都不用动，
+ *   功能照常。为了让这件事真的成立：
+ *     · 接线层查元素**只用 data-***（不许用类名 —— 类名是"长什么样"，会随换 UI 一起换掉）；
+ *     · 这个文件只收**纯数据**（行、选中与否、文案），自己不认识 pickerState / snapshot。
+ *
+ * ⚠️ 里面那段"清单壳"的标记是**从外壳里原样搬过来的**（一个字节没改），免得手抄出错。
+ */
 (function (module, exports, require) {
 
   const { esc } = require('../html');
   
 
 
+  /* ⭐ 界面上的话**只从这一处拿**（她 2026-10-01：「哪怕这些按钮的名称……只要是文字的，全部都给我解耦」）——
+     这个文件里**只写键**：两站共用的句子在 `copy/export.js`，只有提取那一站才出现的在 `copy/extract.js`。
+     `c(键)` = 取一句；`t(键, {…})` = 取一句带空的（模板里写 `{n}` 那种）。键写错当场抛。 */
   const { c, t } = require('../copy');
   
+  /* ⭐ 灰字解耦（她 2026-10-01 · §0①）：**说明性**的整句灰字一律走悬停，文案与气泡样式都在 `src/ui/tips.js`。 */
   const { tip } = require('../tips');
   
+  /* ⭐ 动画就一处：`sourceDetailIn` 的关键帧原来长在外壳里（跨站地盘），现在在 `src/ui/motion.js`。 */
   const motion = require('../motion');
 
   
@@ -44634,10 +45567,24 @@ module.exports = {
 
 
 
+  /* 清单的静态壳：顶上一行（搜索 · **来源/状态/时间** 三个"呼吸式"筛选）· 清单 · 底下那条读数 + 那一排动作。
+     ⚠️ 里面**没有任何插值** —— 它就是一份固定的骨架，动态的部分（行、读数、条件）由下面几个函数拼。
+     ⚠️⚠️ 2026-09-28 解耦（把 3.0.192 那套筛选 UI **请回渲染层**）——这一段很值得记住：
+       那套「呼吸式筛选」原来是**接线层在运行时用 createElement + innerHTML 现搭的**
+       （外壳里的 `decoratePickerUi`：把旧的两行筛选藏起来、再拼出新的轴、再把节点搬来搬去）。
+       这违反了四道缝（"长什么样"归渲染层），而且接线层因此认了三个**类名选择器**
+       （`.picker-source-row` / `.picker-filter-grid` / `.picker-footer`）—— SEAM-003 钉的就是这个，
+       因为类名会随换 UI 整份换掉，接线认了它，UI 就换不动了（那条成功判据当场作废）。
+       现在**把最终结构直接写在这儿**：接线层不再拼标记、也不再搬节点，只按 `data-*` 找到它们。
+       结构完全照"原来跑完那段现搭之后的样子"写，所以**屏幕上看起来一个字都没变**。
+     ⚠️ 三个"隐藏的原生 select"（`.native-filter-select` 的 state/time）留在 `.picker-tools` 末尾：
+       它们是**真值底座** —— 筛选取值仍然只走现成的 `pickerState.filters` 那一处，
+       呼吸式控件只是它的脸（点一下 → 写进 `filters` → 再画回脸上）。 */
   function shellMarkup() {
     return `<div class="picker"><div class="picker-tools"><div class="picker-search-line"><span class="picker-search-box" ${tip('export.search.paste')}><input class="control" data-picker-search placeholder="${c('export.search.placeholder')}"></span></div><div class="picker-filter-axis" data-filter-axis="1"><div class="breath-filter" data-filter-key="source" data-open="false"><button class="bf-head" data-filter-head="source" type="button"><span class="bf-name">${c('export.filter.source')}</span><span class="bf-value" data-filter-value="source">${c('export.filter.source.all')}</span></button><div class="bf-options"><button type="button" data-picker-source="all">${c('export.filter.source.all')}</button><button type="button" data-picker-source="self">${c('export.filter.source.self')}</button><button type="button" data-picker-source="project">${c('export.filter.source.project')}</button></div></div><div class="breath-filter" data-filter-key="state" data-open="false"><button class="bf-head" data-filter-head="state" type="button"><span class="bf-name">${c('export.filter.state')}</span><span class="bf-value" data-filter-value="state">${c('export.filter.state.active')}</span></button><div class="bf-options"><button type="button" data-breath-choice="state" data-value="active">${c('export.filter.state.active')}</button><button type="button" data-breath-choice="state" data-value="all">${c('export.filter.state.all')}</button><button type="button" data-breath-choice="state" data-value="archived">${c('export.filter.state.archived')}</button></div></div><div class="breath-filter" data-filter-key="time" data-open="false"><button class="bf-head" data-filter-head="time" type="button"><span class="bf-name">${c('export.filter.time')}</span><span class="bf-value" data-filter-value="time">${c('export.filter.time.all')}</span></button><div class="bf-options"><button type="button" data-breath-choice="time" data-value="all">${c('export.filter.time.all')}</button><button type="button" data-breath-choice="time" data-value="7d">${c('export.filter.time.last7d')}</button><button type="button" data-breath-choice="time" data-value="30d">${c('export.filter.time.last30d')}</button><button type="button" data-breath-choice="time" data-value="custom">${c('shell.filter.custom.time')}</button></div></div></div><div class="picker-custom-time hidden" data-picker-custom-time><label>${c('shell.filter.custom.start')} <input class="control" type="date" data-picker-start-date></label><label>${c('shell.filter.custom.end')} <input class="control" type="date" data-picker-end-date></label></div><div class="picker-source-detail hidden" data-source-detail="1"><label class="picker-project-wrap" data-picker-project-wrap><select class="control" data-picker-project><option value="">${c('export.filter.project.all')}</option></select></label><select class="control" data-picker-classification><option value="">${c('export.filter.classification.all')}</option></select><select class="control" data-picker-folder><option value="">${c('export.filter.folder.all')}</option></select><label class="picker-subfolders" data-picker-subfolders-wrap><input type="checkbox" data-picker-subfolders checked>${c('export.filter.subfolders')}</label></div><select class="control native-filter-select" data-picker-state><option value="active">${c('export.filter.state.active')}</option><option value="all">${c('export.filter.state.all')}</option><option value="archived">${c('export.filter.state.archived')}</option></select><select class="control native-filter-select" data-picker-time><option value="all">${c('export.filter.time.all')}</option><option value="7d">${c('export.filter.time.last7d')}</option><option value="30d">${c('export.filter.time.last30d')}</option><option value="custom">${c('shell.filter.custom.time')}</option></select></div><div class="picker-shell" data-picker-shell><div class="brush-focus" data-brush-focus></div><div class="picker-list" data-picker-list></div></div><div class="picker-readout"><div class="picker-count-line" data-picker-count></div><div class="picker-attachment-line"><div class="attachment-proof-summary" data-attachment-summary data-tone="neutral"><div class="attachment-proof-copy"><strong data-attachment-summary-label>${c('export.attachment.not.checked')}</strong><div class="attachment-proof-counts" data-attachment-summary-counts>${c('export.attachment.not.checked.hint')}</div></div></div></div></div><div class="picker-footer"><div class="pick-summary"><strong data-selected-count>${t('export.readout.selected', { n: 0 })}</strong><span class="output-summary" data-output-summary>${c('extract.readout.output.default')}</span></div><div class="picker-actions"><span class="primary-split extract-split" data-extract-only="1"><button class="primary" data-extract disabled>${c('extract.action.primary')}</button><button class="plan-badge" data-output-toggle type="button" title="${c('extract.output.title')}" aria-label="${c('extract.output.title')}">▲</button></span><button class="secondary" data-save-selected disabled>${c('export.action.save.local')}</button><span class="primary-split quick-only hidden export-split" data-quick-only><button class="primary" data-full-save type="button" data-export-main="1">${c('export.action.save.full')}</button><button class="plan-badge" data-full-save-plan-open type="button" title="${c('export.output.title')}" aria-label="${c('export.output.title')}">▲</button></span></div></div><div class="completion" data-picker-completion><div class="complete-inner"><div class="complete-mark">✓</div><div class="complete-title">${c('extract.complete.title')}</div><div class="complete-meta" data-complete-meta></div><details class="complete-notes hidden" data-complete-notes><summary>${c('extract.complete.notes')}</summary><div class="complete-note-list" data-complete-note-list></div></details><div class="complete-actions"><button class="secondary" data-complete-continue>${c('extract.complete.continue')}</button><button class="primary" data-complete-home>${c('extract.complete.home')}</button></div></div></div></div>`;
   }
     
+    /* 两个下拉的选项（分类 / 文件夹）——只拼 option，选哪个由接线层写回 DOM 与状态。 */
   function filterOptionsMarkup(values, allLabel) {
     return `<option value="">${esc(allLabel)}</option>`
       + (values || []).map((item) => {
@@ -44650,6 +45597,9 @@ module.exports = {
   
 
 
+  /* 清单里的一行。
+     ⚠️ 只收**纯数据**：{ ref, title, meta, time, selected } —— "这一行该显示什么、选中没选中"
+     这些判断都在接线层（那里才读得到状态），这里只负责长什么样。 */
   function rowMarkup(row = {}) {
     return `<div class="pick-row ${row.selected ? 'selected' : ''}" data-pick-row data-id="${esc(row.ref)}">`
       + '<div class="rail"></div><div><div class="pick-title-line"><div class="pick-title">' + esc(row.title || c('export.row.untitled')) + '</div>'
@@ -44675,22 +45625,41 @@ module.exports = {
 
   
 
+  /* ⚠️ 2026-10-01（她第三轮亲口撤的）：原来这里有一族 `conditionsMarkup` ——
+     「正在生效：当前 + 归档」那半句 + 一颗「清空筛选」，落在那一行 `conditions` 上。
+     她的话（意思）：「**上面都已经显示了，你还有这个正在生效有什么意义**」＋「清空筛选也不要」。
+     → **整块撤掉**（标记、CSS、接线、两个文案键一起撤，不留死代码）。
+     ⚠️ 撤之前把"谁在读它 / 谁依赖它"找全了（这个工程栽过"删了元素、别处还在往它写"）：
+        · 读它的只有 `browser-app.js` 的 `renderPickerConditions` —— 一起撤了；
+        · **`pickerFilterConditions` 那条纯判据留着**：同一个函数还算**空结果那句话**
+          （"这个库里现在有 N 条对话，但没有一条同时满足…"），那一句在清单里照旧要出现；
+        · 三格筛选本身还在（点已选中的那一档就是取消），所以"清空"的能力没有消失。 */
+  /* 清单底下那条读数：**已显示 N 条 / 总共 M 条 · 上一次扫清单：…**
+     ⚠️ 数字只从两处来（已经算好的 shown/total + 同步那一条的读数）；读不到就照实说"还没扫过"。 */
   function countLineText({ shown = 0, total = 0, lastSyncText = c('export.readout.never.synced') } = {}) {
     
 
     
 
 
+    /* ⚠️ 四个空 `{shown}` / `{total}` / `{more}` / `{sync}`；`{more}` 与 `{sync}`（"上次扫描 …"那半句）
+       都是**自由文字** —— 按传进来的先后替换，`{sync}` 必须**最后一个**（见 `copy/export.js` 里那一条）。 */
+    /* ⭐ 2026-10-01（照 v6 `.list-foot.compact-readout` 那一行量到的）：只给出一部分时才补
+       「· 当前先给最近一批」（v6 原话就是 `shown.length < rows.length ? ' · 当前先给最近一批' : ''`）——
+       给全了就不说，免得她以为"还有一半没拿"。 */
     const more = total > shown ? c('export.readout.more') : '';
     return t('export.readout.count', { shown, total, more, sync: lastSyncText });
   }
 
   
 
+  /* 「检测到人工修改」那一块里那两列（她 2026-09-29 定的：这一趟拿哪一版）。
+     ⚠️ 只收纯数据：`{ref, title, humanCount}` + 「逐个设置」时每条选了什么（`choices`）。 */
   function humanScopeChipsMarkup(affected = []) {
     return affected.map((item) => {
       const title = esc(item.title || item.ref);
       
+      /* ⚠️ `{count}` 先填、`{title}` 后填（标题是自由文字 —— 顺序反了，标题里正好写着 `{count}` 的会被二次替换）。 */
       return `<span class="human-scope-chip" title="${title}">${t('extract.human.chip', { count: item.humanCount || 1, title })}</span>`;
     }).join('');
   }
@@ -44726,6 +45695,23 @@ module.exports = {
 
 
 
+  /* 这一站**自己的那几段 CSS**（她 2026-10-01：「长什么样」也是一道缝 —— 原来四站的 CSS
+     一起挤在外壳那个 43 KB 的模板字符串里，换这一站的 UI 就得在外壳里翻）。
+     ⚠️ 判据只有一处：`tools/probe-css-ownership.cjs`（"每一个选择器组都是这一站的"才算它的）。
+     ⚠️ **为什么是一段一段、不是合成一大段**：CSS 的顺序也是"长相"的一部分 —— 同特异度时
+        **后写的赢**。把一站的规则合成一段挪到别处，会悄悄改掉"谁压谁"（第一版就这么翻的车：
+        附件页有一个 div 同时带 `.danger` 和一条附件自己的底色规则，合并之后就变成红底了，
+        是 `_量_样式快照.py --diff` 比出来的）。所以**一段连续的就一段**，外壳按原位置分别装回去。
+     ⚠️ 这里面**不许出现反引号**（在模板字符串里，写了会把模板当场截断 —— 踩过三次）。 */
+  /* ⚠️ 2026-09-28 **从 set-view.js 搬回来的**（这一段的落点在外壳里跟搬之前**同一个位置**，
+     见外壳里 `${setView.styles[1]}${pickerView.styles[17]}` 那一对）：
+     `.opt-row` / `.opt-label` 是「调整输出」那一层里的"格式 / 附件 / ZIP / 形式"那几行的长相 ——
+     **标记就在本文件**，可这两条规则原来住在 `set-view.js` 里（而那一站根本不用这两个类名）——
+     于是"把这一站的长相整份换掉"换不动：实测设置那一屏 **66 处渲染真的变了**。
+     **谁的标记在哪儿，长相就该在哪儿的渲染文件里。**
+     ⚠️ 为什么新加一段、排在最后、由外壳在原位置补一个占位符：CSS 的顺序也是长相的一部分
+        （同特异度时后写的赢），而外壳是按 `${…styles[序号]}` 一段一段装回去的 ——
+        往前面任何一段里塞都会把后面的序号顶掉（占位符就对不上了）。这样搬，字节位置一模一样。 */
   const styles = Object.freeze([
     `
 .selection-export-picker{display:flex;flex:1 1 auto;height:auto;min-height:0;flex-direction:column}`,
@@ -44814,6 +45800,14 @@ module.exports = {
 
 
 
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[10] 占位符）
+  /* ⭐ 2026-10-01（照 v6 量到的，差异清单 §2-1 / §2-2）：
+     · `.picker-search-line .control`：v6 的 `input.searchbox.search-main` 是 **30px / 11.5px / padding:0 10px**
+       （我们原来是 32px / 10.5px / 6px 8px）。`min-height:30px` 是**必须一起写**的 ——
+       外壳的 `.control{min-height:31px}` 会把 height:30px 顶回去（`*{box-sizing:border-box}` 在，所以 30 含边框）。
+     · `.picker-filter-axis`：v6 的 `.filter-row > .filter-axis` 是 **min-height:34px**（我们原来 32px）。
+     ⚠️ 这三格的"176 → 156"**没改**：那是顶上那颗「全选」占的位置，去留要她一句话（差异清单 §2-3 / §5-O）。
+     ⚠️ 边框色（v6 #dde0e5 / 我们 var(--line-2)）也没动：`.control` 那条规则住在外壳里，不归这一站。 */
   "\n.panel[data-station=\"export\"] .picker,.panel[data-station=\"extract\"] .picker{--accent:var(--station-accent);--accent-soft:var(--station-soft);--accent-strong:var(--station-accent)}\n.picker-tools{gap:7px;padding-top:2px}\n.picker-search-line .control{height:30px;min-height:30px;font-size:11.5px;padding:0 10px}\n.picker-filter-axis{width:100%;display:flex;align-items:center;gap:8px;min-height:34px;overflow:hidden;user-select:none;-webkit-user-select:none}",
   
   
@@ -44821,6 +45815,12 @@ module.exports = {
 
 
 
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[11] 占位符）
+  /* ⭐ 2026-10-01（差异清单 §2-2）：三个"呼吸式"筛选格照 v6 的 `.breath-filter` ——
+     border `rgba(38,44,54,.085)`（我们 .10）· radius `10px`（我们 9px）· 底色 `rgba(248,249,251,.56)`（我们 `rgba(255,255,255,.66)`）。
+     ⚠️ 为什么带 `.picker-filter-axis` 这个前缀：那条基础规则住在外壳（`.breath-filter{…}`），
+        而**管理站那个「本地对话」也共用 `.breath-filter`** —— 带前缀只改导出/提取这一站的这一排，
+        不带前缀会把管理站那一排一起改掉（那不是这一条要的东西）。 */
   "\n.picker-filter-axis.has-open .breath-filter[data-open=\"false\"]{flex:.72 1 0}"
   + "\n.picker-filter-axis .breath-filter{border:1px solid rgba(38,44,54,.085);border-radius:10px;background:rgba(248,249,251,.56)}"
   
@@ -44833,11 +45833,23 @@ module.exports = {
 
 
 
+  /* ⭐ 2026-10-01（**她第三轮亲口报的第 3 条**：「这个当前加归档这个字啊，你得稍微的往右边挪一点」）——
+     `.bf-name`（轴名，绝对定位在左 9px）与 `.bf-value`（值，居中）之间原来只靠"值自己居中"错开，
+     实测**最窄**那一格（状态："状态" 18px + "当前" 21px）只留出 **17.75px**（最近的一对 bbox 边到边），
+     看着就是"粘在一起"。改成**按格宽算**：轴名最多占左半格再让 17px，值最多占右半格再让 17px
+     → 两半之间**永远留 >=18px**。为什么用 `calc(50% - …)` 而不是写死像素：
+     三格是 `flex:1 1 0` 三等分（打开一格时另外两格收成 .72，窄到 107px），写死像素在窄格上会又贴回去，
+     而 `50% - 17px` 是按**这一格自己的宽**算的，窄格宽格都成立；对 176px 的常态格，
+     值那 21~42px 的文字远达不到 71px 的上限 → **一点都不会动**（"当前 + 归档" 66px 也仍在 71px 以内）。
+     ⚠️ `.bf-name` 这条基础规则住在外壳（`.bf-name{position:absolute;left:9px;…}`），
+        而这条是本文件的 `styles[11]` 段、排在后面、特异度也一样（都是 0,1,0）→ 压得住。 */
   + "\n.picker-filter-axis .bf-name{right:auto;max-width:calc(50% - 17px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
   + "\n.picker-filter-axis .bf-value{max-width:calc(50% - 17px)}",
   
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[12] 占位符）
   "\n.picker-source-detail{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;width:100%;animation:${motion.anim('sourceDetailIn')}}\n.picker-source-detail.hidden{display:none!important}\n.picker-source-detail .control,.picker-source-detail label{min-width:0}",
   
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[13] 占位符）
   "\n.picker-shell{border-top:1px solid var(--line);border-bottom:0}",
   
   
@@ -44853,6 +45865,20 @@ module.exports = {
 
 
 
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[14] 占位符）
+  /* ⭐ 2026-10-01（F 批，照 v6 的 `.list-foot` + `.actionbar` 量的）：底部拆成**两块** ——
+     ① `.picker-readout`（读数一行：左边"显示 N / M · 上次扫描…"、右边附件小结）
+     ② `.picker-footer`（动作一行：左边"已选 N 条 + 输出小结"、右边那颗主按钮与它的角标）
+     v6 就是这两块：`.list-foot.compact-readout` 544×26 + `.actionbar` 544×45；
+     我们原来是**一块**（读数 / 附件小结 / 已选 / 输出小结 / 四颗按钮全挤在一个 flex 里，实测 85px 高）。
+     ⚠️ 这一段在 CSS 模板字符串里 —— **一个反引号都不许写**。 */
+  /* ⭐ 2026-10-01（差异清单 §2-4 / §2-5，照 v6 `.list-foot.compact-readout` 与 `.actionbar` 量到的）：
+     · `.picker-readout`：v6 = `display:flex;align-items:center;gap:8px;padding:0 2px;min-height:26px;font-size:10.5px`
+       （我们原来 `align-items:baseline;gap:10px;padding:4px 0 0;font-size:9.5px` → 实测高 18.25px）。
+     · `.picker-footer`：v6 `.actionbar` = `min-height:42px;gap:8px;padding-top:8px;border-top`（我们原来 gap:7px、padding-top:5px）。
+       ⚠️ `flex-wrap:nowrap` 也是照 v6（它那条 `.actionbar` 没写 wrap = 默认 nowrap）；
+          配 `.pick-summary{min-width:0;overflow:hidden}` 让"已选 N 条"长了就往里收，**不许把主按钮挤到第二行**。
+     ⚠️ 这一段在 CSS 模板字符串里 —— **一个反引号都不许写**。 */
   "\n.picker-readout{display:flex;align-items:center;gap:8px;padding:0 2px;min-height:26px;font-size:10.5px;color:var(--muted);user-select:none;-webkit-user-select:none}"
   + "\n.picker-readout .picker-count-line{flex:1 1 auto;min-width:0;width:auto;padding:0;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
   + "\n.picker-readout .picker-attachment-line{flex:0 1 auto;min-width:0;border:0!important;margin:0!important;padding:0!important;text-align:right}"
@@ -44890,11 +45916,42 @@ module.exports = {
 
 
 
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[15] 占位符）
+  /* ⭐ 2026-10-01（差异清单 §2-6，照 v6 的 `.split-primary` / `.main-action` / `.split-arrow` 量到的）：
+     v6 是"一圈 10px 圆角外壳 + 主按钮 100×36 + 30×36 的箭头兄弟"，箭头**不是字**，
+     是 `::before` 画的一个小三角（`border-bottom:7px solid #fff`），左侧还有一条 `rgba(255,255,255,.26)` 的竖线。
+     ⚠️ 为什么用 `box-shadow:inset 1px 0 0 …` 画那条竖线、而不是 v6 的 `border-left`：
+        外壳（`browser-app.js`，不归这一批）里有一条**特异性更高**的
+        `.panel[data-station="export"] .quick-only>.plan-badge{…;border-color:var(--station-accent)}`（四边一起上色），
+        它会把我这儿的 border-left 颜色盖成站色（= 跟底色一样 → 线看不见）。
+        inset 阴影它管不着，所以那条线的**颜色与位置**都保得住。这一处是"外壳不许动"逼出来的写法，记在这儿。
+     ⚠️ `.panel[data-station="extract"] .extract-split>[data-extract]{padding-right:16px}` 这一条必须带 `.panel[…]`：
+        外壳里 `.extract-split>[data-extract]{padding-right:32px}` 排在**后面**，同特异度后写的赢；
+        带上 `.panel[data-station="extract"]` 才压得住（箭头现在是**真占位**的兄弟，不需要那 32px 了）。
+     ⭐⭐ 2026-10-01（**她第三轮亲口报的第 1 条**：提取站底部那颗太丑、要做得跟导出站一样）——
+        上面那两处 `.panel[data-station="extract"] …` 的成因，正是"两站形态不一致"的**真根因**：
+          ① 外壳里 `.extract-split>[data-output-toggle]{position:absolute;right:4px;top:4px;bottom:4px}`
+             （0,2,0）比这里的 `.plan-badge{position:relative}`（0,1,0）**特异度高** → 提取那颗箭头
+             **被按回绝对定位**：实测 rect 从"跟按钮并排的 30×36"变成 `x=1170, y=658`（比外壳低 4px、
+             而且整颗探出按钮右边）——**形态当场不一致**；
+          ② `.panel[data-station="extract"] .extract-split>[data-extract]{padding-right:16px}` 又把这颗
+             按钮的右内边距从 32 压到 16 → 按钮里没了"给箭头留的那一格"（导出那颗是 100×36，
+             提取那颗是 **84×36**，外壳只有 100 宽）。
+        → 修法：把"箭头与主按钮**并排**"这件事按**两站同一个特异度**写一遍
+          （`.extract-split>.plan-badge` / `.quick-only>.plan-badge`，都是 0,2,0、都排在组里**后面**），
+          两站的 padding 也一起对齐（都是 16px）。**颜色不动**：测量结论是照 v6 ——
+          导出那颗用 `--export`（#5955d8）、提取那颗用 v6 的 `--extract`/`--station-accent`
+          （#b56f84；v6 原型 `.extract-split button{background:var(--extract)}` 量到的就是这颗粉色）。
+        ⚠️ 改完的判据是**量出来的**：两站都要 外壳 130×36 = 主按钮 100×36 + 箭头 30×36 并排、
+          箭头与按钮**同高同顶**（y 差 0）。 */
   "\n.primary-split{border-radius:10px;overflow:hidden;box-shadow:0 1px 1px rgba(23,25,31,.05)}"
   + "\n.primary-split>.primary{height:36px;min-height:36px;min-width:100px;padding:0 16px;border-radius:0;font-size:12px;font-weight:760}"
   
 
 
+  /* 这一条把**两站**那颗主按钮的上色收成一处（原来住在外壳里、而且是**两条**分开写的：
+     导出那条 `.quick-only>.primary` + 提取那条 `.extract-split>.primary`）——
+     本意一个字没变：底色 = **这一站自己的站色**（导出 #5955d8 / 提取 v6 的 #b56f84），字用 `--surface`。 */
   + "\n.panel[data-station=\"extract\"] .extract-split>.primary,.panel[data-station=\"extract\"] .extract-split>.plan-badge,"
   + ".panel[data-station=\"export\"] .quick-only>.primary,.panel[data-station=\"export\"] .quick-only>.plan-badge{background:var(--station-accent);color:var(--surface)}"
   + "\n.panel[data-station=\"extract\"] .extract-split>[data-extract],.panel[data-station=\"export\"] .quick-only>[data-full-save]{padding-right:16px}"
@@ -44905,6 +45962,10 @@ module.exports = {
   
 
 
+  // ⚠️ 2026-09-28 解耦：从外壳搬过来的（原位置见外壳里 styles[16] 占位符）
+  /* ⭐ 2026-10-01（差异清单 §2-8 连带）：v6 卡片里「名称」那一行**也是 `.config-row`**
+     （106px / gap 12 / min-height 48 / `#eef0f2` 底线）—— 这一行是它的对应物，
+     所以跟着 `.opt-row` 一起对齐，不然同一张卡里两种行高（44 vs 48）一眼就看出来。 */
   "\n.inspect-line[data-package-name-row]{display:grid;grid-template-columns:106px minmax(0,1fr);gap:12px;align-items:center;min-height:48px;border-bottom:1px solid #eef0f2}\n.inspect-kicker{font-size:11px;color:rgb(98,106,117);font-weight:650}.inspect-line[data-package-name-row] .control::placeholder{color:#a0a5ae}\n.panel[data-station=\"extract\"] .output-inspector{--accent:var(--station-accent);--accent-soft:var(--station-soft);--accent-strong:var(--station-accent)}\n.panel[data-station=\"extract\"] .output-inspector input[type=\"checkbox\"],.panel[data-station=\"extract\"] .output-inspector input[type=\"radio\"],.panel[data-station=\"extract\"] .picker input[type=\"checkbox\"]{accent-color:var(--station-accent)}",
   
 
@@ -44914,6 +45975,14 @@ module.exports = {
 
 
 
+  /* ⭐ 2026-09-28 **新加的段，必须排在最后**：`.opt-row` / `.opt-label` 原来住在 `set-view.js` 里
+     （而那一站**根本不用**这两个类名 —— 用它们的标记只在本文件，「调整输出」那一层）。
+     长相跟标记分居两个文件，于是"把这一站的长相整份换掉"换不动：实测设置那一屏 **66 处渲染真的变了**
+     （"格式 / 附件 / ZIP / 形式"那几行当场掉样式）。搬回来就好了：**谁的标记在哪儿，长相就在哪儿的渲染文件里**。
+     ⚠️ 为什么新加一段、排在最后：CSS 的顺序也是长相的一部分（同特异度时后写的赢），
+        而外壳是按 占位符 一段一段装回去的 —— 往前面任何一段里塞都会把后面所有段的序号顶掉
+        （占位符就对不上了，SEAM-006 钉着）。新加一段放最后、外壳在**原来那个位置**补一个占位符，
+        落进页面里的字节位置就和搬之前**一模一样**。 */
   `
 /* ⭐ 2026-10-01（差异清单 §2-8，照 v6 的 .config-row 量到的）：**行高 44→48 · 栅格 104→106 · gap 9→12 ·
    底边线 var(--line)→#eef0f2 · 标签 9.5→11px/650/rgb(98,106,117)**（标签那条同时也要改 styles[9] 里
@@ -44924,6 +45993,9 @@ module.exports = {
   
 
 
+  /* 这一站的**挂载点/层**的标记（原来住在外壳的 HTML 模板里）——
+     ⚠️ 2026-10-01：把整份渲染文件换掉（类名全换）之后量出来面板有 62 处不一样，
+        原因就是这几段标记还留在外壳里，而它们的 CSS 已经归这一层了。搬过来才真的"长相只有一处"。 */
   function exportMountMarkup() {
     return `<div class="selection-export-picker"><!-- ⚠️ 2026-10-01：原来这里有个「‹ 返回导出」头 —— 进了导出站还要再点一下才看到清单，
        跟原型不是一回事（原型里进站就是清单）。头撤了；清单进站自动挂上（ensureExportList）。 --><div class="selection-picker-mount" data-selection-picker-mount style="flex:1;min-height:0"></div></div>`;
@@ -44932,6 +46004,9 @@ module.exports = {
   
 
 
+  /* 这一站的**挂载点/层**的标记（原来住在外壳的 HTML 模板里）——
+     ⚠️ 2026-10-01：把整份渲染文件换掉（类名全换）之后量出来面板有 62 处不一样，
+        原因就是这几段标记还留在外壳里，而它们的 CSS 已经归这一层了。搬过来才真的"长相只有一处"。 */
   function extractMountMarkup() {
     return `<div class="full-picker-mount" data-full-picker-mount style="height:100%"></div>`;
   }
@@ -44939,6 +46014,9 @@ module.exports = {
   
 
 
+  /* 这一站的**挂载点/层**的标记（原来住在外壳的 HTML 模板里）——
+     ⚠️ 2026-10-01：把整份渲染文件换掉（类名全换）之后量出来面板有 62 处不一样，
+        原因就是这几段标记还留在外壳里，而它们的 CSS 已经归这一层了。搬过来才真的"长相只有一处"。 */
   function inspectorLayerMarkup() {
     return `<div class="output-inspector" data-output-inspector><div class="inspector" data-output-inspector-body><!-- 2026-10-01 她：这就是"提完默认放哪 + 格式"那几格；**顶上那颗「收起」拿掉了** ——
        "因为你是右键收起不是吗"。关它有四条路：右键、底下那颗「取消」、底部「保存输出默认」、换站。
@@ -44958,6 +46036,14 @@ module.exports = {
 
 
 
+  /* 「包名」那一行（「调整输出」那一层里的一行）——
+     ⚠️ 2026-09-28（**换 UI 的判据量出来的漏点**）：这一行的长相原来**长在接线层里**
+     （外壳里 `row.className='inspect-line'` 加 `row.innerHTML='<span class="inspect-kicker">包名</span>…'`），
+     可它的 CSS 归这一层 —— 于是"把这一站的长相整份换掉"**换不动**：
+     这一层改了名、接线层自己拼的那份没改，实测导出那一屏**有 59 处渲染真的变了**
+     （`display:grid→block`、`min-height:44px→0`、下边框没了 —— 就是这一行掉样式）。
+     现在标记挪到这一层；接线层只负责"照渲染器交出来的标记建节点、插到该在的位置"。
+     ⚠️ 她 2026-09-30 定的口径照旧：**包名 = 灰字预填**（用 placeholder，点进去直接打字、不用先删旧名字）。 */
   function packageNameRowMarkup() {
     return `<div class="inspect-line" data-package-name-row="1"><span class="inspect-kicker">${c('extract.package.label')}</span><input class="control" data-package-name type="text" autocomplete="off" placeholder="${c('extract.package.placeholder')}"></div>`;
   }
@@ -44972,36 +46058,36 @@ module.exports = {
 
 'use strict';
 
+/* ══ 「分类规则」那一屏的**标记**（冻结 · 2026-10-01 第㊱批从外壳整段搬来）════════════════════
+   ⚠️ 搬的是**标记**，一个字节都没改（除了把两样外壳判断改成从 `deps` 里取）。
+   ⚠️ 为什么搬：① 按《UI与功能解耦方案》那四道缝，这一屏的"长什么样"本来就该在渲染文件里；
+      ② 第㉟批为了照 2.9.85 对齐，改的全是这一屏的标记 —— 却全落在了外壳那个 4178 字符的巨型行上；
+      ③ 搬出来以后，判据才能**读渲染出来的标记**（在那之前只能读源码，那是一条明摆着的欠账）。
+   ⚠️ **依赖注入**：`ruleSeedDefaults` 与 `knownFolderPaths` 是外壳里的判断（要读库/读快照），
+      渲染层**不许自己去读**，所以按值交进来（`deps`）。少了就当场抛错，不许悄悄用空数据画一屏。
 
-
-
-
-
-
-
-
-
-
-
-
-
+   这一屏照 2.9.85 对齐的那几处（她 2026-10-01：「你按照 2.9.85 那一屏重建吧」）：
+     小标「分类设置」+ 大标题「这一类对话以后放到哪里」；
+     四字段一行一个：命名标记 / 标记后怎么分隔 / 放进哪个一级文件夹 / 需要子文件夹吗；
+     预览小标「最终导出位置预览」；勾选框「修改规则时继续识别旧格式」；
+     主色按钮：新建「新增规则并创建文件夹」/ 编辑「保存修改并准备安全迁移」。 */
 
 const { esc } = require('../html');
-
-
+/* ⚠️ 2026-10-01（文案解耦）：这一份里**一个字都不许再写死** —— 界面上看得见的每一句都从
+   `src/ui/copy/manage.js` 按**键**取（这一屏归管理站那一张表）。键写错当场抛。 */
 const { c, t } = require('../copy');
 
   function ruleEditorMarkup(rule={},seed={},deps={}){
   const {ruleSeedDefaults,knownFolderPaths}=deps||{};
   if(typeof ruleSeedDefaults!=='function'||typeof knownFolderPaths!=='function')throw new Error('rules-view: 要把 ruleSeedDefaults / knownFolderPaths 交进来（渲染层不自己去读库）');
-  
-
-
-
-
-
-
-
+  /* ⭐ 2026-10-01（第 19 轮，她：「先以 HTML 为基准……让插件看起来就像 HTML 一样」）：
+     这一屏照 v2 原型的「规则编辑器」重排成**三步向导**：
+       `.rule-editor-top` = 顶栏（`‹ 分类规则` 在左 · **规则名居中** · `删除规则` 在右）+ 三步轴（1·识别 / 2·位置 / 3·确认）
+       `.rule-stage` = 三步各一屏（怎么识别 / 放到哪里 / 确认结果）
+       `.rule-footer` = 上一步 / 下一步（到第三步才出「保存」）
+     ⚠️ **能力锚点一个没动**（`data-rule-field` / `data-rule-connector` / `data-rule-root` / `data-sub-mode` / `data-rule-sub` /
+        `data-rule-keep-alias` / `data-rule-save` / `data-rule-delete` / `data-preview-*`）—— 这一轮只搬壳与顺序，接线照旧认得。
+     ⚠️ 仍与 HTML 有差：HTML 的「连接方式 / 划分方式」是**按钮条**，我们这两格还是 `<select>`（下一轮换成按钮条）。 */
   const defaults=ruleSeedDefaults(seed.seedFolder),field=rule.field||seed.field||'',connector=rule.connector??seed.connector??' ',root=rule.root_folder||seed.root||defaults.root||'',sep=rule.folder_separator??(seed.folder_separator??defaults.folder_separator),sub=rule.subfolder_path||defaults.subfolder_path||'',connectorPresets=new Set([' ','','-','/','_','：']),connectorMode=connectorPresets.has(connector)?connector:'__custom__',subMode=sep===''?'none':sep==='/'?'slash':sep==='-'?'-':sep==='_'?'_':sep===' '?'space':'custom',roots=[...new Set(knownFolderPaths().map(x=>x.split('/')[0]).filter(Boolean))],subs=[...new Set(knownFolderPaths().map(x=>x.split('/').slice(1).join('/')).filter(Boolean))];
   const pairTitles=Array.isArray(seed.pairingTitleCandidates)?seed.pairingTitleCandidates:[],pairFolders=Array.isArray(seed.pairingLocalCandidates)?seed.pairingLocalCandidates:[];
   const pairTitleMarkup=pairTitles.length?`<div class="field pair-helper"><div class="help-label">${c('manage.pair.rule.helper.title')}</div><select class="control" data-rule-pair-title><option value="">${c('manage.pair.choose.placeholder')}</option>${pairTitles.map((x,i)=>`<option value="${i}">${esc(`${x.field} ${x.connector===' '?'[普通空格]':x.connector||'[无连接符]'} · ${(x.examples||[])[0]||''}`)}</option>`).join('')}</select></div>`:'';
@@ -45085,10 +46171,14 @@ module.exports = { ruleEditorMarkup, styles };
 },
 "src/ui/stations/rules-wire.js": function(module, exports, require) {
 'use strict';
-
-
-
-
+/*
+ * rules-wire.js — 「分类规则」编辑器那一屏**三步向导的接线**（步轴 / 上一步 / 下一步）。
+ *
+ * ⭐ 2026-10-01（第 25 轮）：它原来长在外壳里（`browser-app.js`）—— 外壳字节上限是**只许往下**的棘轮（SEAM-002），
+ *   而这一程为了照 v2 做三步向导又往里加了这一段代码，把上限顶破了。
+ *   正解就是《UI与功能解耦方案》第③条的方向：**接线也独立成文件**（样板是 `set-wire.js`，规矩见 SEAM-007）：
+ *   认得全是 `data-*`、不拼标记、行数封顶、依赖显式交进来。
+ */
 (function (module, exports, require) {
 
   function createRuleStepsWire({ $, $$ } = {}) {
@@ -46107,6 +47197,7 @@ module.exports = { styles, setupWizardMarkup };
 const { META_ROOT } = require('../storage/meta-paths');
 
 
+/* ⚠️ 键 → 字 只能从这一处拿（`src/ui/copy.js`；本文件就在 `src/ui/` 下，所以是 `./copy`）。 */
 const { c, t } = require('./copy');
 
 const { deriveConditions, normalizeTaskStatus, projectStatusBar, attachmentMetaDetail } = require('../runtime/status-model');
@@ -46227,7 +47318,7 @@ function detailsViewModel({currentTask=null,conversationState={},attachmentState
      「查看详情」= **这一次任务的具体情况**。
      所以这里只留：① 当前任务那段（阶段/进度/错误码/下一步）② 最近任务日志。
      原来的「对话总览」「附件总览（三视角 + 时间档 + 分类计数 + 来源）」全部**不在这里重复念** ——
-     那些在读数的老家：管理 → 附件（三视角完整版）、管理 → 对话。
+     那些读数的老家：管理 → 附件（三视角完整版）、管理 → 对话。
      判据函数（missingCategoryCounts / attachmentMetaDetail）保留，别的地方还在用。 */
   const sections=[];
   const taskSection=currentTaskSection(currentTask);
@@ -46247,6 +47338,9 @@ function detailsViewModel({currentTask=null,conversationState={},attachmentState
     
     
     
+  // 三个视角分开报：同一批资产的不同切法，会重叠，这是设计如此。
+  // 以前把它们合成一个"当前 Conversation 引用 N"：全量对账一登记，数字就从 700 跳到 1306，
+  // 用户没法判断是"坏了"还是"发现了新东西"。现在各算各的账。
     const views=attachmentState.views||null;
     if(views){
       const conv=views.conversation||{},l=views.file_library||{},a=views.local_assets||{};
@@ -46278,6 +47372,9 @@ function detailsViewModel({currentTask=null,conversationState={},attachmentState
         
         
         
+      // ⚠️ 2026-09-28 附件收尾（施工单 §10）：原来这里是口语「平台不给」。
+      //   正式文案统一成「**当前来源不可获取**」—— 它强调的只是**当前账号 / 当前平台来源**拿不到，
+      //   不代表本地没有、也不代表永远拿不到（她给的正式解释见施工单 §10）。
         row(c('shell.detail.row.view1.missing'),t('shell.detail.view1.missing.value',{n:num(conv.usable_missing_asset_count)}),t('shell.detail.view1.missing.detail',{retryable:num(conv.retryable_count),unavailable:num(conv.platform_unavailable_count),manual:num(conv.manual_supplement_count),sandbox:num(conv.sandbox_intermediate_count)})),
         ...bucketRows,
         row(c('shell.detail.row.view2.library'),t('shell.detail.view2.value',{n:num(l.registered_asset_count)}),t('shell.detail.view2.detail',{present:num(l.present_asset_count),missing:num(l.missing_asset_count),referenced:num(l.referenced_by_conversation_count),library_only:num(l.library_only_count)})),
@@ -46297,6 +47394,8 @@ function detailsViewModel({currentTask=null,conversationState={},attachmentState
       
 
 
+    /* ⭐ 2026-10-01（§0① 灰字边界 · 她这一轮亲拍）：「现有对话当前没有引用附件」这句**说明**
+       有引用就不摆（上面那几行已经照实念过数字了）。判据与表层那一处共用 `attachmentMetaDetail`。 */
       ...(num(attachmentState.total_assets)?[]:[row(c('shell.detail.row.attachment.none'),attachmentMetaDetail(attachmentState))]),
     ]});
 
@@ -46463,40 +47562,40 @@ module.exports = { installTooltipController };
 },
 "src/ui/ui-state.js": function(module, exports, require) {
 'use strict';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+/*
+ * src/ui/ui-state.js —— **「现在是什么状态」只有这一处**（四道缝里的第③道）
+ *
+ * 她 2026-10-01 定的（《UI与功能解耦方案_2026-10-01.md》）：
+ *   状态层 = 纯数据，**没有 DOM**；每个站一个 slice，接口就是"读 / 写"。
+ * ⚠️ 这个文件里不许出现 DOM（document / window / querySelector / innerHTML / 事件），
+ *   也不许拼标记 —— 守卫 tests/closure-decoupling-seams.test.js（SEAM-003）盯着。
+ *
+ * ⭐ 为什么这么分（成功判据）：**"以后换 UI 时，接线和状态一行都不用改。"**
+ *   换 UI 动的是"长什么样"（`src/ui/stations/*-view.js`）与"点了干什么"（接线层）；
+ *   状态这一份**两边都不该动** —— 所以它单独一个文件、接口稳定。
+ *
+ * ⚠️ 现在先搬进来的是**清单那一份**（`createPickerSlice`：导出站与提取站共用的那一屏）。
+ *   剩下的（`snapshot` / `station` / `busy` / `activeManage` / `layerDraftOrder` …）还在
+ *   `browser-app.js` 里 —— 那些是**会被重新赋值**的绑定（`let`），搬它们要连所有赋值点一起改，
+ *   等下一批（一批一站，每批全量绿）。**搬法**：这个文件只放"一个对象、只 mutate"的那种状态
+ *   （这样外壳里 `pickerState.xxx` 那些用法一个字都不用改）。
+ */
 (function (module, exports, require) {
 
   const { createSelectionStore } = require('../extraction/selection-store');
   const { createPickerQueue } = require('../runtime/picker-queue');
 
-  
-
+  /* 清单（导出站 / 提取站共用的那一屏）那一份状态。
+     ⚠️ 里面每一个键都**只是数据**：没有 DOM、没有函数（除了"选中"那两个薄壳）。 */
   function createPickerSlice() {
     const selection = createSelectionStore({ identityOf: (value) => typeof value === 'object' ? (value?.catalog_ref || value?.conversation_uid || value?.conversation_id || '') : value });
-    
-
+    /* 「选中了哪几条」的两种读法：`selection`（store 本体）+ `selected`（她习惯的 Set 样子）。
+       两个都是**同一个 store** 的薄壳，不许各存一份。 */
     const selected = { add(value) { selection.select(value, { anchor: false }); return this; }, delete(value) { const existed = selection.has(value); selection.deselect(value, { anchor: false }); return existed; }, clear() { selection.clear(); }, has(value) { return selection.has(value); }, get size() { return selection.size(); }, [Symbol.iterator]() { return selection.selectedIds()[Symbol.iterator](); } };
     return {
-      
+      /* 那一屏的 DOM 节点（外壳建好之后放进来；只存引用，不碰它） */
       picker: null,
-      
+      /* 这一屏的"现在什么样"：全是纯数据 */
       state: {
         selected, rows: [], brush: null, mode: 'quick', scene: 'quick', quickScope: 'all', projects: [],
         filterOpen: null, quickPageStage: 1, quickTruncated: false, quickLoading: false,
@@ -46506,7 +47605,7 @@ module.exports = { installTooltipController };
       },
       selection,
       selected,
-      
+      /* 「存完接着点，不用等」那条队列（跑完自动接着跑） */
       queue: createPickerQueue(),
     };
   }
@@ -46534,10 +47633,13 @@ const { isMetaPath, LEGACY_META_ROOT, META_ROOT } = require('./storage/meta-path
 
 
 
+/* ⭐ 2026-09-28（她定的规矩：「以后做都是同时做两份」）——
+   **这一份包是「完整版」还是「运行版」**。
+   ⚠️ 别改成"从文件大小或 DOM 上猜" —— 只有打包那一刻知道这件事，别处猜都是错的。 */
 const BUILD_CHANNEL = typeof __ACF_BUILD_CHANNEL__ === 'string' ? __ACF_BUILD_CHANNEL__ : 'full';
 
 const VERSION_CENTER = Object.freeze({
-  app: '3.1.79',
+  app: '3.1.80',
   build: 'axis-model-rewrite-project-vs-selfnamed-2026-10-07',
   /* 每次交付都要换的构建号（用于分辨“到底更新没更新”） */
   build_id: '3.1.19',
@@ -46557,6 +47659,8 @@ const LIBRARY_PRODUCT_ID = 'ai-chat-flow';
 
 
 
+/* 界面上那一格版本号要显示的整串（外壳的 `.app-version` 用它）——
+   ⚠️ **只在这一处拼**：跑测试 / 排查时"我现在装的到底是哪一份"全靠它，别处再拼一遍就会两处不一致。 */
 const VERSION_LABEL = BUILD_CHANNEL === 'runtime' ? `${VERSION_CENTER.app} · 运行版` : VERSION_CENTER.app;
 
 function createLibraryManifest({ createdAt = new Date().toISOString(), migratedFrom = null } = {}) {
@@ -46598,18 +47702,24 @@ function legacyPathHints(normalized) {
 
 
 
+// numbered-v1（2.9.85 规范排布）的痕迹。
+// 真机教训：干净库 ChatGPT新 顶层是 00_原始…90_工程文件、账本在 90_工程文件/conversation-index.json，
+// 旧判据一个都不命中 → 被当成 adoptable（"没被管理的库"）→ 那 283 个对话一个都看不见。
+// 这种库必须走"升级"这条路，不能当空库初始化。
 function numberedLayoutHints(normalized) {
   const hasEngineeringLedger = normalized.includes('90_工程文件/conversation-index.json');
   const hasEngineeringState = normalized.includes('90_工程文件/内部状态/index.json');
   
 
 
+  /* ⚠️ 2026-09-30（她定的 §V5）：**前五层的号是她排的**（01_JSON 也可能变成 01_PDF），
+   认层看名字那半截（layer-numbering）；门与文件库那几个是结构，照旧写死。 */
 const STRUCTURE_ROOT_NAMES = ['10_项目', '11_归档', '12_已删除', '20_文件库', '90_工程文件'];
 const layerNumbering = require('./library/layer-numbering');
 function isKnownRootName(firstSegment) {
   const name = String(firstSegment || '');
   if (STRUCTURE_ROOT_NAMES.includes(name)) return true;
-  return Boolean(layerNumbering.layerFromDirectory(name));   
+  return Boolean(layerNumbering.layerFromDirectory(name));   // 00_原始 / 任意号_JSON|Markdown|PDF|Word|附件
 }
   const hasNumberedContent = normalized.some((p) => isKnownRootName(String(p).replace(/\\/g, '/').split('/')[0]));
   return { hasEngineeringLedger, hasEngineeringState, hasNumberedContent };
@@ -46620,6 +47730,11 @@ function isKnownRootName(firstSegment) {
 
 
 
+// ⚠️ `entries: null` = **调用方这次没有列目录**（2026-09-17 为"打开面板不许走全库"加的）：
+//   只有一种合法用法 —— **manifest 已经读到了**。这时下面的判定在 manifest 那一段就返回了，
+//   根本用不到 entries（`listPaths()` 走一遍真机 22432 个文件，是秒级的）。
+//   如果既没列目录、又没有 manifest，那就是调用方用错了 —— 直接说清楚，**不许**拿空数组冒充
+//   "这个目录是空的"（那会把一个好好的库判成空库然后初始化，把她的东西盖掉）。
 function detectLibrarySnapshot({ entries = [], manifest = null, legacyMetaManifest = null } = {}) {
   const listed = entries !== null && entries !== undefined;
   if (!listed && !manifest) {
@@ -46648,6 +47763,9 @@ function detectLibrarySnapshot({ entries = [], manifest = null, legacyMetaManife
   
   
   
+  // 插件自己的库，但 manifest 还在库根老位置（账本搬家前建的库）：
+  // 这是"我们自己的库、只差搬个家"，必须判"需要升级"，不是"外来文件"。
+  // 判成 blocked 的后果：用户自己用了很久的库被拒之门外（真机脏库就是这种形状）。
   if (legacyMetaManifest) {
     const legacyValidation = validateLibraryManifest(legacyMetaManifest);
     if (legacyValidation.ok) {
@@ -46664,6 +47782,9 @@ function detectLibrarySnapshot({ entries = [], manifest = null, legacyMetaManife
   
   
   
+  // A broken or foreign file inside our reserved namespace must never be overwritten.
+  // 注意：规范位置（90_工程文件/.ai-chat-flow）和老位置（库根 .ai-chat-flow）都要挡，
+  // 否则老库一旦 manifest 损坏就会被判成"没被管理的库"→ 可能被当空库初始化。
   if (normalized.some((p) => isMetaPath(p))) {
     return { kind: 'blocked', writable: false, reason: 'reserved_namespace_without_valid_manifest' };
   }
@@ -46685,6 +47806,8 @@ function detectLibrarySnapshot({ entries = [], manifest = null, legacyMetaManife
 
   
   
+  // Unrelated files/folders are allowed to coexist. Initialization only creates
+  // our own manifest and later writes paths owned by indexed Conversations.
   return { kind: 'adoptable', writable: true, reason: 'unmanaged_files_preserved' };
 }
 

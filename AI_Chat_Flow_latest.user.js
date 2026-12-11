@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 对话流转 3.0
 // @namespace    local.only.ai.chat.flow.v3
-// @version      3.1.79
+// @version      3.1.80
 // @description  AI 对话流转 — 把 ChatGPT / DeepSeek 的对话导出并整理进本地资料库（格式 / 分类 / 对话 / 文件）。
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -34012,7 +34012,7 @@ const CLASS_TEXT = Object.freeze({
   unreadable_edit: {
     human: '你改过的那一份里有插件读不懂的地方。',
     touched: 'kept',
-    way_out: '你那一份**一个字都没被改过**；把那一处改回标准写法（或者先把它挪走）再点一次。',
+    way_out: '你那一份一个字都没被改过；把那一处改回标准写法（或者先把它挪走）再点一次。',
   },
   partial_write: {
     human: '写到一半，后面那一步没走完。',
@@ -34040,7 +34040,7 @@ const CLASS_TEXT = Object.freeze({
     way_out: '请检查当前平台的登录状态，稍后重试。若持续失败，请提供诊断信息以排查平台兼容问题。',
   },
   internal_assert: {
-    human: '这一步没做成，而且这不是你操作的问题 —— 是插件自己没接上。',
+    human: '操作未完成（插件内部衔接异常）。',
     touched: 'none',
     way_out: '请保留本次提示，并将最近任务记录提供给维护者排查。',
   },
@@ -34071,7 +34071,7 @@ define(['conversation_not_local'], {
 });
 define(['conversation_layers_insufficient'], {
   cause: 'disk_mismatch',
-  human: '这一条要拿出去的那几层一份都没有。',
+  human: '该对话尚未生成可提取的格式文件。',
   way_out: '先在「导出」里存一次；只留了「原始」也行 —— 提取会自己现算。',
 });
 define(['pdf_missing'], {
@@ -34114,22 +34114,22 @@ define(
 define(['local_markdown_parse_failed'], {
   cause: 'unreadable_edit',
   human: '你在这一条的 Markdown 里留了一个没关上的代码块（``` 那三撇没收尾）。',
-  way_out: '把那一处的 ``` 补上再点一次；**别的对话照常做，这一条会被跳过**，你不用停下手上的事。',
+  way_out: '把那一处的 ``` 补上再点一次；别的对话照常做，这一条会被跳过，你不用停下手上的事。',
 });
 define(['local_json_parse_failed'], {
   cause: 'unreadable_edit',
   human: '你在这一条的 JSON 里改出了不合语法的内容。',
-  way_out: '改回合法 JSON 再点一次；**别的对话照常做，这一条会被跳过**。',
+  way_out: '改回合法 JSON 再点一次；别的对话照常做，这一条会被跳过。',
 });
 define(['local_json_semantic_invalid'], {
   cause: 'unreadable_edit',
   human: '你在这一条的 JSON 里改出来的内容，插件读不成一条对话（比如少了对话 ID、或者消息不成对）。',
-  way_out: '把改坏的那一处改回去再点一次；**这一条会被跳过，别的照常**。',
+  way_out: '把改坏的那一处改回去再点一次；这一条会被跳过，别的照常。',
 });
 define(['local_json_human_contribution_invalid'], {
   cause: 'unreadable_edit',
   human: '你在这一条里标的"手动补充/修正"那一段，插件对不上它指的是哪一条消息。',
-  way_out: '把那段标注里指的消息改回原样（或者先删掉那段标注）再点一次；**这一条会被跳过，别的照常**。',
+  way_out: '把那段标注里指的消息改回原样（或者先删掉那段标注）再点一次；这一条会被跳过，别的照常。',
 });
 define(['folder_kind_unknown'], {
   cause: 'unreadable_edit',
@@ -34149,12 +34149,12 @@ define(['rule_invalid'], {
 define(['legacy_conversion_would_erase_messages', 'legacy_index_shape_unrecognized'], {
   cause: 'unreadable_edit',
   human: '这个老库的资料库记录格式插件认不出（怕转过去反而把你的对话弄没）。',
-  way_out: '什么都不用改：**老库原样留着**，插件不会动它。想接过来就先照 3.0 建一个新目录，用「把老库接过来」重新走一次。',
+  way_out: '什么都不用改：老库原样留着，插件不会动它。想接过来就先照 3.0 建一个新目录，用「把老库接过来」重新走一次。',
 });
 define(['legacy_content_unrecognized', 'existing_current_raw_history_normalize_failed'], {
   cause: 'unreadable_edit',
   human: '这一份老格式的内容插件读不成一条对话。',
-  way_out: '这一条会被跳过，**别的照常**；它原样留在库里，你想留着就留着。',
+  way_out: '这一条会被跳过，别的照常；它原样留在库里，你想留着就留着。',
 });
 define(['shortcut_foreign_action_invalid'], {
   cause: 'unreadable_edit',
@@ -34198,7 +34198,7 @@ define(["shortcut_result_record_failed"], {
 define(['copy_verify_failed', 'local_copy_verify_failed', 'legacy_copy_verify_failed', 'shortcut_copy_verify_failed'], {
   cause: 'partial_write',
   human: '新那一份写下去以后回读核对没对上。',
-  way_out: '再点一次（同一条会接着做）；**旧的那一份一定还在**，不会出现"新的没写、旧的又没了"。',
+  way_out: '再点一次（同一条会接着做）；旧的那一份一定还在，不会出现"新的没写、旧的又没了"。',
 });
 define(['rules_write_verify_failed'], {
   cause: 'partial_write',
@@ -34223,17 +34223,17 @@ define(['commit_partial'], {
 define(['migration_incomplete', 'legacy_source_delete_failed'], {
   cause: 'partial_write',
   human: '老库往新库搬的本轮没搬完。',
-  way_out: '再点一次「把老库接过来」接着搬；**没搬完之前老库一个文件都不会删**。',
+  way_out: '再点一次「把老库接过来」接着搬；没搬完之前老库一个文件都不会删。',
 });
 define(['destination_exists', 'target_exists_with_different_content'], {
   cause: 'partial_write',
   human: '要搬过去的那个位置已经有东西了（而且和这一份不一样）。',
-  way_out: '**两边的都原样留着，一件都没删**。要合，就自己比较一下（或者把目标那个先改名）再点一次。',
+  way_out: '两边的都原样留着，一件都没删。要合，就自己比较一下（或者把目标那个先改名）再点一次。',
 });
 define(['canonical_hash_mismatch', 'readback_mismatch', 'verification_failed', 'copy_failed'], {
   cause: 'partial_write',
   human: '写下去那一份和源头的内容校验值对不上，插件当场停下了。',
-  way_out: '再点一次；**停下的那一刻旧的一份还在**，没有"删了不补"这回事。',
+  way_out: '再点一次；停下的那一刻旧的一份还在，没有"删了不补"这回事。',
 });
 
 
@@ -34252,13 +34252,13 @@ define(['unreadable'], {
 define(['stat_unavailable'], {
   cause: 'environment',
   human: '这个浏览器不让我看那个文件的大小和改动时间。',
-  way_out: '跳过这一条就行（插件会当它"没法核对"，**不当成改过、也不当成没改**）；别的对话照常。',
+  way_out: '跳过这一条就行（插件会当它"没法核对"，不当成改过、也不当成没改）；别的对话照常。',
 });
 define(['incomplete_fresh_must_not_overwrite_complete_current'], {
   cause: 'platform',
   human: '这次从网页抓回来的那一份不完整，插件没拿它去盖你手上那份完整的。',
   touched: 'kept',
-  way_out: '**你那份完整的原样留着**；想再抓一次就过一会儿再点一次。',
+  way_out: '你那份完整的原样留着；想再抓一次就过一会儿再点一次。',
 });
 
 
@@ -34308,7 +34308,7 @@ define(['rules_revision_conflict'], {
 define(['source_scope_mismatch'], {
   cause: 'internal_state',
   human: '这个资料库记录记的是另一个账号/另一个站点的库。',
-  way_out: '确认你网页上登的是当初那个账号；要是确实换了账号，就在「设置 → 资料库 → 保存位置」里另选一个目录当库（**选新目录不会动老库**）。',
+  way_out: '确认你网页上登的是当初那个账号；要是确实换了账号，就在「设置 → 资料库 → 保存位置」里另选一个目录当库（选新目录不会动老库）。',
 });
 define(['upgrade_mode_mismatch'], {
   cause: 'internal_state',
@@ -34331,13 +34331,13 @@ define(['conversation_selection_unresolved'], {
 });
 define(['extract_entry_required', 'output_preferences_required'], {
   cause: 'needs_consent',
-  human: '还没选"拿出去放在哪儿、用什么格式"。',
+  human: '尚未设置提取输出目录和输出格式。',
   way_out: '在「提取」那一页先挑好这两样，再点「提取」。',
 });
 define(['extraction_canceled'], {
   cause: 'needs_consent',
   human: '这一次提取是你自己按了取消。',
-  way_out: '想接着拿就再点一次「提取」；已经拿出去的那几份留在原地，插件不会去删。',
+  way_out: '如需继续请重新点击「提取」；已导出的文件保留在原位置，不会被删除。',
 });
 define(['full_save_running'], {
   cause: 'needs_consent',
@@ -34395,7 +34395,7 @@ define(['redundancy_transport_unavailable'], {
 define(['redundancy_backup_failed'], {
   cause: 'platform',
   human: '这一件从平台文件库没拿回来。',
-  way_out: '下次导出、或点「补齐文件库备份」会再试；一直拿不到就去「管理 → 附件 → 手动补充」自己交回。',
+  way_out: '下次导出或点击「补齐文件库备份」时将重试；若持续失败，可前往「管理 → 附件 → 手动补充」手动导入。',
 });
 define(['folder_not_empty'], {
   cause: 'needs_consent',
@@ -34405,7 +34405,7 @@ define(['folder_not_empty'], {
 define(['upgrade_target_not_empty', 'upgrade_target_is_source', 'upgrade_no_managed_assets'], {
   cause: 'needs_consent',
   human: '要接过来的那个目录不空（或者正好是原来那个老库）。',
-  way_out: '在「选择资料库」那一步换一个**空的**新目录再来一次；**老库一个字节都不会被动**。',
+  way_out: '在「选择资料库」那一步换一个空的新目录再来一次；老库一个字节都不会被动。',
 });
 define(['library_not_migratable'], {
   cause: 'needs_consent',
@@ -34425,13 +34425,13 @@ define(['source_identity_ambiguous', 'source_identity_collision'], {
 define(['legacy_protection_conflict'], {
   cause: 'needs_consent',
   human: '这个老库里已经有一份 3.0 的自命名规则了，插件不敢覆盖它。',
-  way_out: '你那份规则**原样留着**，插件另存了一份备份。照常往下走就行，想用老库的规则再去那一页手动加。',
+  way_out: '你那份规则原样留着，插件另存了一份备份。照常往下走就行，想用老库的规则再去那一页手动加。',
 });
 define(['platform_human_content_conflict', 'human_human_content_conflict', 'content_conflict'], {
   cause: 'needs_consent',
   human: '这一条有两处本地修改撞在一起了，插件不替你决定留哪个。',
   touched: 'kept',
-  way_out: '你改的那一份**一个字都没被改**；把两处改成一处在同一条消息上（或者删掉其中一处），再点一次就过去了。',
+  way_out: '你改的那一份一个字都没被改；把两处改成一处在同一条消息上（或者删掉其中一处），再点一次就过去了。',
 });
 
 
@@ -34443,7 +34443,7 @@ define(['file_system_access_unavailable'], {
 define(['library_permission_denied'], {
   cause: 'environment',
   human: '这个文件夹的读写权限没给插件。',
-  way_out: '去「设置」站那一行点「重新授权」，在弹出来的框里点「允许」；**没授权之前一个字节都没动**。',
+  way_out: '去「设置」站那一行点「重新授权」，在弹出来的框里点「允许」；没授权之前一个字节都没动。',
 });
 define(['library_unavailable'], {
   cause: 'environment',
@@ -34453,7 +34453,7 @@ define(['library_unavailable'], {
 define(['layer_layout_unknown'], {
   cause: 'environment',
   human: '读不到库里现在有哪些目录，所以这次一个都不动。',
-  way_out: '先去「设置」站点一次「重新授权」（或重新选一次同一个库），让插件能列目录；再把这一格保存一次。**没读清楚之前它不会动任何目录。**',
+  way_out: '先去「设置」站点一次「重新授权」（或重新选一次同一个库），让插件能列目录；再把这一格保存一次。没读清楚之前它不会动任何目录。',
 });
 define(['zip_deflate_unsupported'], {
   cause: 'environment',
@@ -34541,12 +34541,12 @@ const NOT_AN_ERROR = Object.freeze(new Set([
 define(['takeover_needed', 'upgrade_needed', 'layout_upgrade_required_instead', 'numbered_v1_layout_requires_upgrade', 'meta_relocation_required'], {
   cause: 'needs_consent',
   human: '这个库的目录还是老样子，得先搬一次才能按新规矩用。',
-  way_out: '在「选择资料库」那一步点一次它给出的那一颗（搬之前会先念"要动哪几个目录"）；**不点就一个字节都不动**。',
+  way_out: '在「选择资料库」那一步点一次它给出的那一颗（搬之前会先念"要动哪几个目录"）；不点就一个字节都不动。',
 });
 define(['no_ledger_detected', 'not_a_plugin_library', 'invalid_or_foreign_manifest', 'reserved_namespace_without_valid_manifest'], {
   cause: 'needs_consent',
   human: '这个目录看起来不是插件建的库（或者它的记号认不出）。',
-  way_out: '插件**一个字节都不会动它**。想拿它当库，就在「选择资料库」里另选一个空目录；要在旁边用，把它的东西复制过去就行。',
+  way_out: '插件一个字节都不会动它。想拿它当库，就在「选择资料库」里另选一个空目录；要在旁边用，把它的东西复制过去就行。',
 });
 define(['unmanaged_files_preserved', 'legacy_paths_without_recognized_records_preserved', 'legacy_evidence_detected'], {
   cause: 'needs_consent',
@@ -41328,13 +41328,13 @@ module.exports = { createBreathFilterWire };
 
     'manage.pair.action.choose.local': '配对并登记成规则',
     'manage.pair.action.choose.title': '选择网页命名配对',
-    'manage.pair.no.local': '本轮检查没有可配对的真实本地目录；**照样能直接登记成规则**（文件夹以后再建，建好自动归位）。',
+    'manage.pair.no.local': '本轮检查未发现可配对的本地目录；仍可直接登记为规则，待后续创建目录后将自动归位。',
     'manage.pair.no.title': '当前没有可用的网页命名候选；先执行一次「检查变化」，或继续手动登记规则。',
     'manage.pair.heading.local': '配对哪个本地文件夹',
     'manage.pair.heading.title': '选择要配对的网页命名',
     /* [REV-2026-10-08] ②③ 网页命名的两态说明（用户 2026-10-08 锁定：候选是**本地文件夹名**）。 */
-    'manage.pair.hint': '候选是**本地文件夹的名字**（不是对话名）。选好 = 以后这类网页标题自动进那个文件夹。',
-    'manage.pair.free.hint': '没有候选也能直接登记：先写成规则，文件夹你以后再建（建好自动归位）；也可以在上面填一个已有的本地文件夹名。',
+    'manage.pair.hint': '下方候选为本地文件夹名称（非对话标题）。选中后，同类标题将自动归入该目录。',
+    'manage.pair.free.hint': '无候选时也可直接填写规则，待后续创建对应目录后自动归位，或在上方输入已有文件夹名。',
     'manage.pair.search': '搜索本地文件夹名',
     'manage.pair.choose.placeholder': '请选择，不会自动替你绑定',
     /* [REV-2026-10-08] 这一条原来是 `manage.pair.hint`，与上面"候选是本地文件夹名"那句**重名**
@@ -42072,7 +42072,7 @@ module.exports = { createBreathFilterWire };
     'shell.dock.closed.detail': "已记录放弃决定，无需继续处理。附件记录保留，可在附件管理中取消放弃或手动补充。",
     'shell.dock.restore.one': '重新补回这一件',
     'shell.dock.restoring.one': '正在把这一件放回…',
-    'shell.dock.row.unclear': '这一行没有说清是哪一件，先不动它',
+    'shell.dock.row.unclear': '该条目信息不完整，暂不处理',
     'shell.dock.restored': '已放回',
     'shell.dock.restored.detail': "已取消本地删除标记。下次保存或点击「补齐对话附件」时，将尝试重新下载。",
     'shell.dock.row.restored': '已放回 · 待下次保存',
@@ -42185,10 +42185,10 @@ module.exports = { createBreathFilterWire };
     'shell.set.output.read.failed': '读不到输出位置：{message}',
     'shell.set.output.changed': '输出位置默认改成「{name}」',
     'shell.set.output.changed.detail': "后续提取默认使用此位置。可在「设置 → 对话 → 输出位置」更改。",
-    'shell.set.attach.sweep.done': '已收摊 {removed} 个真文件，回到预览状态（保留占位、清单、取回命令）',
-  'shell.set.attach.sweep.none': '取回区里没有需要收的真文件，已经是预览状态',
-  'shell.set.attach.sweep.failed': '收摊没做完：{message}',
-  'shell.set.attach.sweep.saved': '自动收摊设置已保存',
+    'shell.set.attach.sweep.done': '已清理 {removed} 个临时附件文件，恢复预览状态（保留清单与取回脚本）',
+  'shell.set.attach.sweep.none': '取回区里没有需要清理的临时文件，已是预览状态',
+  'shell.set.attach.sweep.failed': '取回区清理未完成：{message}',
+  'shell.set.attach.sweep.saved': '自动清理取回区设置已保存',
   'shell.set.attach.naming.saved': '附件命名方式已保存',
     'shell.set.attach.naming.save': '保存附件命名方式',
     'shell.set.history.kept': '提取历史保留：已设置',
@@ -42255,7 +42255,7 @@ module.exports = { createBreathFilterWire };
     'shell.manage.rule.deleted': "自命名规则已删除",
 
     
-    'shell.manage.pick.category.first': "先挑一个已有的自命名，再点「确认位置」。",
+    'shell.manage.pick.category.first': "请先选择一个已有自命名分类，再点击「确认位置」。",
     'shell.manage.already.in.folder': '这条对话本来就在「{folder}」里，没有要改的。',
     'shell.manage.moving.conversation': '移动对话…',
     'shell.manage.position.updated': '位置已更新：{folder}',
@@ -42304,7 +42304,7 @@ module.exports = { createBreathFilterWire };
     
     /* [REV-2026-10-08] ① 落点矛盾（用户 2026-10-08 锁定）：**各层**分别落在不同文件夹 → 选**一个分类文件夹**。
        注意点（用户原话）：**不是**"固定四层"，**不是**"选格式"；下拉里是**文件夹名**。 */
-    'shell.manage.pending.split.vector': "这条对话的**各层**文件被放在了好几个不同的文件夹里（比如 JSON 在 A 夹、Markdown 在 B 夹、附件在 C 夹）—— 它只能住一个地方。请选一个分类文件夹，主按钮会把**所有层一起**归过去（缺的层按规则补齐）；只动位置，不动内容。",
+    'shell.manage.pending.split.vector': "这条对话的不同格式文件分散在多个文件夹中（例如 JSON 与 Markdown 不在同一目录）。请选择一个目标分类文件夹，点击主按钮统一归位；仅调整位置，不改动内容。",
     /* [REV-2026-10-08] 用户 2026-10-08 锁定：`uncertain` / `repair` **不进待处理**（都已改 auto）。
        这两条文案只作为口径留档，界面上不再有引用点。 */
     'shell.manage.pending.uncertain': "（已改自动）定位不确定不存在：没项目 → 去自命名；没分类 → 直接进「未归类」。",
@@ -42316,7 +42316,7 @@ module.exports = { createBreathFilterWire };
     /* [REV-2026-10-08] ②③ 网页新命名：候选是**本地文件夹名**（不是对话名）。
        有候选 = 配对并登记；没候选 = 直接登记（按钮不灰，文件夹以后自建、建好自动归位）。
        忽略一律是「这次不处理」。 */
-    'shell.manage.pending.remote.title.copy': "网页侧出现没登记过的标题格式（有 {n} 条对话在用，例如「{example}」）。下面列的是**本地文件夹名**：选一个 = 配对并登记成规则，以后这类标题自动进那个文件夹；没有候选也能直接登记（文件夹以后自建，建好自动归位）。不处理就点「忽略（这次不处理）」，下次检查还会问。",
+    'shell.manage.pending.remote.title.copy': "网页端出现未登记的新标题格式（共 {n} 条对话，例如「{example}」）。下方列出的是本地文件夹名称：选中后将配对并登记为规则，后续同类标题会自动归入该目录；无候选时也可直接登记，待创建目录后自动归位。暂不处理可点击「忽略（这次不处理）」。",
     'shell.manage.pending.upgrade.copy': '检测到这是老版本建的资料库。请选一种接过来的方式；在你选之前不会动任何文件。',
     /* [REV-2026-10-08] 下面三条（新目录 / 空目录）**已改 auto、不再出卡**，只作口径留档。 */
     'shell.manage.pending.new.folder': '新目录 · {name}',
@@ -46537,7 +46537,7 @@ const { isMetaPath, LEGACY_META_ROOT, META_ROOT } = require('./storage/meta-path
 const BUILD_CHANNEL = typeof __ACF_BUILD_CHANNEL__ === 'string' ? __ACF_BUILD_CHANNEL__ : 'full';
 
 const VERSION_CENTER = Object.freeze({
-  app: '3.1.79',
+  app: '3.1.80',
   build: 'axis-model-rewrite-project-vs-selfnamed-2026-10-07',
   /* 每次交付都要换的构建号（用于分辨“到底更新没更新”） */
   build_id: '3.1.19',
